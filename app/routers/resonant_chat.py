@@ -103,6 +103,7 @@ from ..services.tool_executor import tool_executor
 from ..services.tool_classifier import tool_classifier
 # Extracted modules (Phase A decomposition)
 from ..infrastructure.service_client import service_client, ServiceClient, CircuitBreaker, ServiceState
+from ..services import chat_billing
 from .chat_models import (
     SendMessageRequest, MessageData, GeneratedImageData, WebSearchResultData,
     ToolResultData, ResonantChatResponse, ConversationMessageRequest,
@@ -3941,41 +3942,24 @@ async def get_providers(
     is_superuser = request.headers.get("x-is-superuser", "false").lower() == "true"
     unlimited_credits = request.headers.get("x-unlimited-credits", "false").lower() == "true"
 
-    # Free tier credit limit
-    FREE_TIER_CREDITS = 1000
-
-    # Check if user is on a paid plan (role encodes plan tier)
-    # Plan-based roles: free_user, plus_user, max_user, team_user, team_admin, org_admin
-    is_paid_user = user_role in ["plus_user", "max_user", "team_user", "team_admin", "org_admin"] or \
-                   is_superuser or unlimited_credits
-    
-    # Determine user plan name
-    user_plan = "free"
-    if is_superuser:
-        user_plan = "admin"
-    elif user_role == "plus_user":
-        user_plan = "plus"
-    elif user_role == "max_user":
-        user_plan = "max"
-    elif user_role in ["team_user", "team_admin", "org_admin"]:
-        user_plan = "team"
-    elif unlimited_credits:
-        user_plan = "unlimited"
-    
-    # Get user's credit balance for free users
-    credits_remaining = FREE_TIER_CREDITS
+    # Plan and balance come from billing; only privileged accounts are unmetered.
+    is_paid_user = is_superuser or unlimited_credits or user_role in ("platform_owner", "admin")
+    user_plan = "admin" if is_paid_user else "none"
+    credits_remaining = 0
     if user_id and not is_paid_user:
         try:
-            credit_data = await service_client.call_service(
+            entitlements = await service_client.call_service(
                 "billing_service",
                 "GET",
-                f"http://billing_service:8000/billing/credits/balance/{user_id}"
+                f"http://billing_service:8000/billing/entitlements/{user_id}",
+                headers=chat_billing._headers(),
             )
-            if credit_data:
-                credits_remaining = credit_data.get("balance", FREE_TIER_CREDITS)
+            if entitlements:
+                user_plan = entitlements.get("plan") or "none"
+                credits_remaining = (entitlements.get("credits") or {}).get("balance", 0)
         except Exception as e:
             logger.warning(f"Billing service failed: {e}")
-    
+
     has_credits = is_paid_user or credits_remaining > 0
     
     # Get user's own API keys (BYOK)
@@ -4141,7 +4125,7 @@ async def get_providers(
         "is_paid_user": is_paid_user,
         "credits": {
             "remaining": credits_remaining if not is_paid_user else None,
-            "total": FREE_TIER_CREDITS if not is_paid_user else None,
+            "total": None,
             "unlimited": is_paid_user
         },
         "message": message
