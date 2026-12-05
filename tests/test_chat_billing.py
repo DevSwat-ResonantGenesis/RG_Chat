@@ -94,3 +94,31 @@ def test_privileged_and_unbilled_paths_skip_billing_and_no_usage_releases(client
     with TestClient(app) as c:
         c.post("/resonant-chat/message", headers=USER)
     assert reserve.call_count == 1 and release.call_count == 1
+
+
+@respx.mock
+def test_platform_tavily_search_is_metered_user_key_is_not(monkeypatch):
+    from app.services.web_search import WebSearchService
+
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-platform")
+    hits = {"results": [{"title": "t", "url": "https://e.com", "content": "c"}]}
+    seen = []
+
+    def tavily(request):
+        seen.append(json.loads(request.content).get("api_key") or request.headers.get("authorization"))
+        return httpx.Response(200, json=hits)
+
+    respx.post("https://api.tavily.com/search").mock(side_effect=tavily)
+
+    async def run():
+        meter, token = metering.start_meter()
+        try:
+            await WebSearchService().search("q")
+            await WebSearchService().search("q", tavily_key="tvly-user")
+        finally:
+            metering.stop_meter(token)
+        return meter.usages
+
+    usages = asyncio.get_event_loop().run_until_complete(run())
+    assert usages == [{"kind": "units", "provider": "tavily", "endpoint": "search/basic", "units": 1}]
+    assert len(seen) == 2

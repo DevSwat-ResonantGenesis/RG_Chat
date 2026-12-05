@@ -8,8 +8,8 @@ Provides real-time web search capabilities using multiple providers:
 import os
 import logging
 import httpx
+from rg_llm import metering
 from typing import List, Dict, Optional, Any
-from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
@@ -41,11 +41,9 @@ class WebSearchResult:
 
 
 class WebSearchService:
-    """Web search service with multiple provider support."""
+    """Web search: Tavily (metered on the platform key) with a free DuckDuckGo fallback."""
     
     def __init__(self):
-        self.tavily_api_key = os.getenv("TAVILY_API_KEY")
-        self.serp_api_key = os.getenv("SERPAPI_KEY")
         self.timeout = 10.0
 
     @staticmethod
@@ -53,66 +51,32 @@ class WebSearchService:
         if not raw:
             return []
         return [k.strip() for k in raw.split(",") if k.strip()]
-    
-    def set_api_keys(self, tavily_key: Optional[str] = None, serp_key: Optional[str] = None):
-        """Set API keys dynamically (for user-provided keys)."""
-        if tavily_key:
-            self.tavily_api_key = tavily_key
-        if serp_key:
-            self.serp_api_key = serp_key
-    
+
     async def search(
         self,
         query: str,
         max_results: int = 5,
-        search_type: str = "general",  # general, news, images
+        search_type: str = "general",  # general, news
+        tavily_key: Optional[str] = None,
     ) -> List[WebSearchResult]:
-        """
-        Perform web search using available providers.
-        
-        Args:
-            query: Search query
-            max_results: Maximum number of results
-            search_type: Type of search (general, news, images)
-        
-        Returns:
-            List of WebSearchResult objects
-        """
-        results = []
-        
-        tavily_keys = self._split_keys(self.tavily_api_key)
-        if tavily_keys:
-            for idx, key in enumerate(tavily_keys):
-                try:
-                    results = await self._search_tavily(query, max_results, search_type, api_key=key)
-                    if results:
-                        logger.info(
-                            f"🔍 Tavily search returned {len(results)} results for: {query[:50]} (key_index={idx})"
-                        )
-                        return results
-                except httpx.HTTPStatusError as e:
-                    status = getattr(e.response, "status_code", None)
-                    logger.warning(f"Tavily search failed (status={status}, key_index={idx}): {e}")
-                except Exception as e:
-                    logger.warning(f"Tavily search failed (key_index={idx}): {e}")
-        
-        serp_keys = self._split_keys(self.serp_api_key)
-        if serp_keys:
-            for idx, key in enumerate(serp_keys):
-                try:
-                    results = await self._search_serpapi(query, max_results, api_key=key)
-                    if results:
-                        logger.info(
-                            f"🔍 SerpAPI search returned {len(results)} results for: {query[:50]} (key_index={idx})"
-                        )
-                        return results
-                except httpx.HTTPStatusError as e:
-                    status = getattr(e.response, "status_code", None)
-                    logger.warning(f"SerpAPI search failed (status={status}, key_index={idx}): {e}")
-                except Exception as e:
-                    logger.warning(f"SerpAPI search failed (key_index={idx}): {e}")
-        
-        # Try DuckDuckGo as free fallback
+        """Search with Tavily (the user's own key first, then the platform key, metered), falling back to
+        free DuckDuckGo. Keys are passed per call because this service is shared between requests."""
+        depth = "advanced" if search_type == "news" else "basic"
+        keys = [(k, "user") for k in self._split_keys(tavily_key)]
+        keys += [(k, "platform") for k in self._split_keys(os.getenv("TAVILY_API_KEY"))]
+        for idx, (key, source) in enumerate(keys):
+            try:
+                results = await self._search_tavily(query, max_results, search_type, api_key=key)
+            except Exception as e:
+                logger.warning(f"Tavily search failed (key_index={idx}, source={source}): {e}")
+                continue
+            if source == "platform":
+                # Published price: 1 credit per basic search, 2 per advanced, $0.008 per credit.
+                metering.record_usage({"kind": "units", "provider": "tavily", "endpoint": f"search/{depth}", "units": 1})
+            if results:
+                logger.info(f"🔍 Tavily search returned {len(results)} results for: {query[:50]}")
+                return results
+
         try:
             results = await self._search_duckduckgo(query, max_results)
             if results:
@@ -120,10 +84,10 @@ class WebSearchService:
                 return results
         except Exception as e:
             logger.warning(f"DuckDuckGo search failed: {e}")
-        
+
         logger.warning(f"All search providers failed for query: {query[:50]}")
         return []
-    
+
     async def _search_tavily(
         self,
         query: str,
@@ -164,32 +128,6 @@ class WebSearchService:
                     url="",
                     snippet=data["answer"],
                     source="tavily_answer",
-                ))
-            
-            return results
-    
-    async def _search_serpapi(self, query: str, max_results: int, api_key: str) -> List[WebSearchResult]:
-        """Search using SerpAPI (Google results)."""
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.get(
-                "https://serpapi.com/search",
-                params={
-                    "api_key": api_key,
-                    "q": query,
-                    "num": max_results,
-                    "engine": "google",
-                },
-            )
-            response.raise_for_status()
-            data = response.json()
-            
-            results = []
-            for item in data.get("organic_results", []):
-                results.append(WebSearchResult(
-                    title=item.get("title", ""),
-                    url=item.get("link", ""),
-                    snippet=item.get("snippet", ""),
-                    source="serpapi",
                 ))
             
             return results

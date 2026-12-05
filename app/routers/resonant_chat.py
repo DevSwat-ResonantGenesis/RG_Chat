@@ -229,6 +229,7 @@ async def _run_architect_background(
                 if _clean:
                     _clean = _sanitize_agent_response(_clean)
                 try:
+                    hasher = ResonanceHasher()
                     a_hash = hasher.hash_text(_clean) if _clean else _simple_hash("")
                     a_xyz = hasher.hash_to_coords(a_hash) if _clean else _hash_to_xyz_simple(a_hash)
                 except Exception:
@@ -1362,10 +1363,9 @@ async def stream_message(
             # ── Web search ──
             if WEB_SEARCH_AVAILABLE and web_search and _tool_web_search and not response_text:
                 try:
-                    if user_api_keys:
-                        web_search.set_api_keys(tavily_key=user_api_keys.get("tavily"), serp_key=user_api_keys.get("serpapi"))
                     yield _sse_event({"event": "step", "step": "web_search", "query": _effective_msg[:60]})
-                    _ws_results = await web_search.search(query=_effective_msg, max_results=5)
+                    _ws_results = await web_search.search(query=_effective_msg, max_results=5,
+                                                          tavily_key=(user_api_keys or {}).get("tavily"))
                     if _ws_results:
                         _ws_ctx = web_search.format_results_for_context(_ws_results)
                         context_messages.append({"role": "system", "content": _ws_ctx + "\n\nIMPORTANT: Use these web search results as the primary source of truth."})
@@ -2370,15 +2370,11 @@ async def send_message(
     web_search_query = safe_user_message
     if WEB_SEARCH_AVAILABLE and web_search and web_search_needed:
         try:
-            if user_api_keys:
-                web_search.set_api_keys(
-                    tavily_key=user_api_keys.get("tavily"),
-                    serp_key=user_api_keys.get("serpapi"),
-                )
             print(f"[WEB_SEARCH] Executing search for: {web_search_query[:60]!r}", flush=True)
             web_search_results = await web_search.search(
                 query=web_search_query,
                 max_results=5,
+                tavily_key=(user_api_keys or {}).get("tavily"),
             )
             print(f"[WEB_SEARCH] Got {len(web_search_results)} results", flush=True)
             if web_search_results:
