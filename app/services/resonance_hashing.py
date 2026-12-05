@@ -642,11 +642,15 @@ class ResonanceHasher:
         Used for backward compatibility with existing code.
         
         Args:
-            hash_str: Hash string (hex)
+            hash_str: Hash string (hex, may have prefix like 'hs1_')
         
         Returns:
             Tuple of (x, y, z) coordinates
         """
+        # Strip hash prefix if present (e.g., 'hs1_')
+        if '_' in hash_str:
+            hash_str = hash_str.split('_')[-1]
+        
         # Use first 24 characters of hash for coordinates
         # Each coordinate gets 8 hex characters (32 bits)
         if len(hash_str) < 24:
