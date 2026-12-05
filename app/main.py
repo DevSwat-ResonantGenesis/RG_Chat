@@ -79,6 +79,10 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# Charge each chat message its measured model cost (added before CORS so CORS stays outermost).
+from .services.chat_billing import ChatBillingMiddleware
+app.add_middleware(ChatBillingMiddleware)
+
 # Add CORS middleware
 app.add_middleware(
     CORSMiddleware,

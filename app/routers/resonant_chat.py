@@ -93,7 +93,6 @@ except ImportError:
     IMAGE_GENERATION_AVAILABLE = False
 # Plan Limits Enforcement (GTM Critical)
 from ..services.plan_limits import plan_limits_service
-from ..services.credit_deduction import deduct_credits
 # Layer 9: Output Correction (Hash Sphere Architecture)
 from ..services.output_correction import output_correction
 # Enhanced Metrics Calculation (NLP + Semantic Analysis)
@@ -932,20 +931,6 @@ async def stream_message(
     await session.commit()
     await session.refresh(user_msg)
 
-    # ── Deduct credits ──
-    try:
-        await deduct_credits(
-            user_id=user_id, action="chat_message",
-            description=f"Chat message in {chat_id[:8]}...",
-            user_role=user_role, is_superuser=is_superuser,
-            unlimited_credits=unlimited_credits,
-        )
-    except httpx.HTTPStatusError as e:
-        if e.response is not None and e.response.status_code == 402:
-            raise HTTPException(status_code=402, detail="Credits exhausted")
-        raise
-    except Exception:
-        pass
 
     # ── Detect tool ──
     # Fetch 5 full messages + 20 summarized messages for context
@@ -1389,12 +1374,9 @@ async def stream_message(
             # ── Image generation ──
             if IMAGE_GENERATION_AVAILABLE and image_generation and _stream_image_gen and not response_text:
                 try:
-                    if user_api_keys and user_api_keys.get("openai"):
-                        image_generation.set_api_key(openai_key=user_api_keys.get("openai"))
-                    image_generation.set_user_keys(user_api_keys)
                     _img_prompt = image_generation.extract_image_prompt(_effective_msg)
                     yield _sse_event({"event": "step", "step": "image_generating", "message": f"Generating image: {_img_prompt[:80]}"})
-                    _gen_images = await image_generation.generate(prompt=_img_prompt, model="auto", size="1024x1024", quality="standard")
+                    _gen_images = await image_generation.generate(prompt=_img_prompt, size="1024x1024", quality="standard", user_openai_key=(user_api_keys or {}).get("openai"))
                     print(f"[STREAM-IMAGEGEN] Got {len(_gen_images) if _gen_images else 0} images", flush=True)
                     if _gen_images:
                         _first_img = _gen_images[0]
@@ -2079,68 +2061,6 @@ async def send_message(
     await session.refresh(user_message)
     
     # ============================================
-    # STEP 3.3: DEDUCT CREDITS FOR CHAT MESSAGE
-    # ============================================
-    try:
-        credit_result = await deduct_credits(
-            user_id=user_id,
-            action="chat_message",
-            description=f"Chat message in conversation {chat_id[:8]}...",
-            user_role=user_role,
-            is_superuser=is_superuser,
-            unlimited_credits=unlimited_credits,
-        )
-        logger.info(f"💳 Credits deducted. New balance: {credit_result.get('balance', 'unknown')}")
-    except httpx.HTTPStatusError as e:
-        logger.error(f"❌ Credit deduction failed: {e}")
-        if e.response is not None and e.response.status_code == 402:
-            required = 20
-
-            tier_normalized = (user_plan or "").strip().lower()
-            if tier_normalized in {"developer", "free"}:
-                action_url = "/pricing"
-                detail_msg = "Credits exhausted. Upgrade to Plus to get more credits."
-            else:
-                action_url = "/billing"
-                detail_msg = "Credits exhausted. Buy more credits to continue."
-
-            available = None
-            try:
-                payload = e.response.json()
-                if isinstance(payload, dict):
-                    available = payload.get("available")
-                    required = payload.get("required") or payload.get("cost") or required
-                    action_url = payload.get("action_url") or payload.get("upgrade_url") or action_url
-
-                    detail_val = payload.get("detail")
-                    if isinstance(detail_val, str) and detail_val.strip():
-                        detail_msg = detail_val
-                    elif isinstance(detail_val, dict):
-                        detail_msg = (
-                            detail_val.get("message")
-                            or detail_val.get("detail")
-                            or detail_msg
-                        )
-            except Exception:
-                pass
-
-            return JSONResponse(
-                status_code=402,
-                content={
-                    "error": "insufficient_credits",
-                    "detail": detail_msg,
-                    "message": detail_msg,
-                    "action_url": action_url,
-                    "required": required,
-                    "available": available,
-                },
-            )
-        raise
-    except Exception as e:
-        logger.error(f"❌ Credit deduction failed: {e}")
-        raise
-    
-    # ============================================
     # STEP 3.5: GET RECENT MESSAGES FOR LINEAGE & CREATE DSID
     # ============================================
     # Query recent messages first for lineage tracking
@@ -2477,17 +2397,14 @@ async def send_message(
     generated_images = []
     if IMAGE_GENERATION_AVAILABLE and image_generation and image_gen_needed:
         try:
-            if user_api_keys and user_api_keys.get("openai"):
-                image_generation.set_api_key(openai_key=user_api_keys.get("openai"))
-            image_generation.set_user_keys(user_api_keys)
             logger.info(f"\U0001f3a8 Image generation triggered for: {safe_user_message[:50]}...")
             image_prompt = image_generation.extract_image_prompt(safe_user_message)
             try:
                 generated_images = await image_generation.generate(
                     prompt=image_prompt,
-                    model="auto",
                     size="1024x1024",
                     quality="standard",
+                    user_openai_key=(user_api_keys or {}).get("openai"),
                 )
                 if generated_images:
                     logger.info(f"\U0001f3a8 Generated {len(generated_images)} image(s) via {generated_images[0].model}")

@@ -77,20 +77,6 @@ class AgentEngine:
             result = await self._spawn_internal(task, context, model, agent_type, images)
             success = bool(result.get("content"))
             
-            # Deduct credits for agent step if user_id provided
-            if user_id and success:
-                try:
-                    from .credit_deduction import deduct_credits
-                    await deduct_credits(
-                        user_id=user_id,
-                        action="agent_step",
-                        amount=500,  # Agent step cost from pricing.yaml
-                        description=f"Agent {agent_type or 'reasoning'} execution"
-                    )
-                    logger.info(f"💳 Deducted 500 credits for agent step ({agent_type})")
-                except Exception as e:
-                    logger.warning(f"Agent credit deduction failed: {e}")
-            
             return result
         finally:
             # Track performance metrics
