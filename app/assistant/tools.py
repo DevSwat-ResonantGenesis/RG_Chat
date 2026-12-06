@@ -76,7 +76,8 @@ SPECS: List[Dict[str, Any]] = [
     {"name": "create_agent", "description": "Create a new agent (after the user confirmed the plan). Optionally schedule it in the same call.",
      "parameters": _obj({"name": {"type": "string"}, "goal": {"type": "string", "description": "what ONE run does (no recurrence words)"},
                          "instructions": {"type": "string", "description": "optional extra system instructions for the agent"},
-                         "tools": {"type": "array", "items": {"type": "string"}},
+                         "tools": {"type": "array", "items": {"type": "string"}, "description": "agent tool ids from agent_tool_catalog "
+                                   "(e.g. web_search, fetch_url, memory_write), not your own chat tools"},
                          "schedule": _SCHEDULE, "confirmed": _CONFIRMED}, ["name", "goal", "tools", "confirmed"])},
     {"name": "update_agent", "description": "Change an agent's name, goal, instructions, tools or status (active/paused).",
      "parameters": _obj({"agent_id": {"type": "string"}, "name": {"type": "string"}, "goal": {"type": "string"},
@@ -165,6 +166,23 @@ class ToolError(Exception):
     pass
 
 
+_TOOL_ALIASES = {"read_url": "fetch_url", "memory_search": "memory_read", "remember": "memory_write",
+                 "search": "web_search", "browse": "fetch_url", "email": "send_email"}
+
+
+async def _valid_agent_tools(ctx: ToolContext, names: Optional[List[str]]) -> Optional[List[str]]:
+    """Map chat tool names to agent tool ids and reject names agents don't have (an agent with a bogus
+    tool fails on its first run)."""
+    if not names:
+        return None
+    catalog = {t.get("id") or t.get("name") for t in await _agents(ctx, "GET", "/available-tools")}
+    mapped = list(dict.fromkeys(_TOOL_ALIASES.get(n, n) for n in names))
+    unknown = [n for n in mapped if n not in catalog]
+    if unknown:
+        raise ToolError(f"unknown agent tools {unknown}; use names from agent_tool_catalog")
+    return mapped
+
+
 def _agent_brief(a: Dict[str, Any]) -> Dict[str, Any]:
     return {k: a.get(k) for k in ("id", "name", "status", "description", "model", "tools", "created_at") if a.get(k) is not None}
 
@@ -238,9 +256,10 @@ async def _run(name: str, a: Dict[str, Any], ctx: ToolContext) -> Any:
         return rows[:80]
     if name == "create_agent":
         prompt = (a.get("instructions") or "").strip()
+        agent_tools = await _valid_agent_tools(ctx, a.get("tools"))
         body = {"name": a["name"][:255], "description": a["goal"], "system_prompt": prompt or None,
                 "provider": DEFAULT_AGENT_PROVIDER, "model": DEFAULT_AGENT_MODEL, "temperature": 0.5,
-                "tool_mode": "manual" if a.get("tools") else "smart", "tools": a.get("tools") or None, "status": "active"}
+                "tool_mode": "manual" if agent_tools else "smart", "tools": agent_tools, "status": "active"}
         agent = await _agents(ctx, "POST", "/", body)
         out = {"created": _agent_brief(agent)}
         if a.get("schedule"):
@@ -251,7 +270,8 @@ async def _run(name: str, a: Dict[str, Any], ctx: ToolContext) -> Any:
         return out
     if name == "update_agent":
         fields = {k: v for k, v in {"name": a.get("name"), "description": a.get("goal"), "system_prompt": a.get("instructions"),
-                                     "tools": a.get("tools"), "status": a.get("status")}.items() if v is not None}
+                                     "tools": await _valid_agent_tools(ctx, a.get("tools")),
+                                     "status": a.get("status")}.items() if v is not None}
         if not fields:
             raise ToolError("nothing to change")
         return {"updated": await _agents(ctx, "PATCH", f"/{a['agent_id']}", fields)}

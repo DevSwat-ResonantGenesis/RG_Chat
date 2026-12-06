@@ -39,7 +39,7 @@ async def run(
     norm = _ALIASES.get((provider or "").lower(), (provider or "").lower()) or None
     keys = {k: v for k, v in (user_keys or {}).items() if not k.startswith("__")} or None
 
-    text, used_provider, used_model = "", "", ""
+    text, final_text, used_provider, used_model = "", "", "", ""
     for _round in range(MAX_ROUNDS):
         req = LLMRequest(messages=messages, provider=norm, model=model or "", temperature=0.6, max_tokens=4096,
                          tools=tools.chat_tools(), tool_choice="auto", stream=True, user_id=ctx.user_id)
@@ -64,6 +64,7 @@ async def run(
             return
         text += round_text
         if not calls:
+            final_text = round_text
             break
         messages.append({"role": "assistant", "content": round_text or None, "tool_calls": [
             {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments or "{}"}} for c in calls]})
@@ -81,4 +82,6 @@ async def run(
             yield {"type": "chunk", "content": "\n\n"}
     else:
         text += "\n\n(I stopped after several tool steps; tell me if you want me to continue.)"
-    yield {"type": "done", "content": text.strip(), "provider": used_provider, "model": used_model}
+    # Text written before a tool call is usually a draft the model rewrites after the result: keep only the
+    # final answer (the UI replaces the streamed text with this on "done").
+    yield {"type": "done", "content": (final_text or text).strip(), "provider": used_provider, "model": used_model}
