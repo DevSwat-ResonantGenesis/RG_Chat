@@ -103,7 +103,7 @@ async def _prepare(body: SendMessageRequest, request: Request, session: AsyncSes
     await session.commit()
     keys = await _keys(user_id)
     ctx = tools.ToolContext(user_id=user_id, org_id=org_id, chat_id=chat_id, role=role,
-                            last_user_text="" if from_claude else message,
+                            last_user_text="" if from_claude else message, source="claude-code" if from_claude else "user",
                             tavily_key=(keys or {}).get("tavily"))
     return ctx, chat_id, message, history, keys
 

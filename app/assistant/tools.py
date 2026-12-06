@@ -77,6 +77,7 @@ class ToolContext:
     actions: List[Dict[str, Any]] = field(default_factory=list)  # what changed, for the UI / audit
     ui_actions: List[Dict[str, Any]] = field(default_factory=list)  # screen actions for the browser (open_ui)
     media: List[Dict[str, Any]] = field(default_factory=list)       # what media tools made (for the regenerate card)
+    source: str = "user"   # "claude-code" when relayed by a Claude Code session (rg_ask): it can never confirm
 
     def headers(self) -> Dict[str, str]:
         return {"x-user-id": self.user_id, "x-org-id": self.org_id, "x-user-role": self.role,
@@ -387,6 +388,9 @@ async def execute(name: str, args: Dict[str, Any], ctx: ToolContext) -> str:
         if name == "computer_run" and is_read_only_command(str(args.get("command") or "")):
             mutating = False  # reading (ps, ls, df, git status...) doesn't need a yes
         if mutating and not (args.get("confirmed") is True and is_confirmation(ctx.last_user_text)):
+            if ctx.source == "claude-code":
+                return ("NOT DONE: this request came from a Claude Code session, which can't approve actions. Say that the "
+                        "user must approve it themselves in their Resonant Genesis chat.")
             return ("NOT DONE: this action needs the user's explicit confirmation. Tell them exactly what you will do "
                     "and ask them to confirm; call again with confirmed=true only after their next message says yes.")
         result = await _run(name, args, ctx)
