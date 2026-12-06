@@ -90,14 +90,20 @@ async def _prepare(body: SendMessageRequest, request: Request, session: AsyncSes
     message = (body.message or "").strip()
     if not message and not body.images:
         raise HTTPException(status_code=422, detail="Empty message")
-    chat = await _chat_for(session, user_id, org_id, body.chat_id, message or "Image", body.agent_hash)
+    # Messages relayed by a Claude Code session (RG MCP tool rg_ask) are labeled, and can never confirm an action.
+    from_claude = request.headers.get("x-rg-source") == "claude-code"
+    if from_claude:
+        message = f"[From Claude Code on the user's computer] {message}"
+    chat = await _chat_for(session, user_id, org_id, body.chat_id,
+                           "Claude Code" if from_claude else (message or "Image"), body.agent_hash)
     chat_id = str(chat.id)
     history = await _history(session, chat_id)
     session.add(ResonantChatMessage(chat_id=chat.id, role="user", content=message or "(image)", hash=_hash(message),
                                     agent_hash=body.agent_hash))
     await session.commit()
     keys = await _keys(user_id)
-    ctx = tools.ToolContext(user_id=user_id, org_id=org_id, chat_id=chat_id, role=role, last_user_text=message,
+    ctx = tools.ToolContext(user_id=user_id, org_id=org_id, chat_id=chat_id, role=role,
+                            last_user_text="" if from_claude else message,
                             tavily_key=(keys or {}).get("tavily"))
     return ctx, chat_id, message, history, keys
 
