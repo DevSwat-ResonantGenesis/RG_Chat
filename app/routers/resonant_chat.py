@@ -1380,10 +1380,12 @@ async def stream_message(
                                     "role": "system",
                                     "content": f"TOOL OUTPUT ({detected_tool.name}):\n{_summary}\n\nUse this data to answer the user's question.",
                                 })
-                    yield _sse_event({"event": "step", "step": "tool_result", "tool": detected_tool.id,
-                                      "success": bool(_stream_tool_result and _stream_tool_result.get("success"))})
+                    # detected_tool may have been cleared above (discarded false positive): never touch .id on None
+                    if detected_tool is not None:
+                        yield _sse_event({"event": "step", "step": "tool_result", "tool": detected_tool.id,
+                                          "success": bool(_stream_tool_result and _stream_tool_result.get("success"))})
                 except Exception as _te:
-                    print(f"[STREAM-TOOL] {detected_tool.id} FAILED: {_te}", flush=True)
+                    print(f"[STREAM-TOOL] {getattr(detected_tool, 'id', None)} FAILED: {_te}", flush=True)
 
             # ── Web search ──
             if WEB_SEARCH_AVAILABLE and web_search and _tool_web_search and not response_text:
