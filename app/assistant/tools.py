@@ -41,6 +41,7 @@ class ToolContext:
     tavily_key: Optional[str] = None    # BYOK search key, if the user has one
     actions: List[Dict[str, Any]] = field(default_factory=list)  # what changed, for the UI / audit
     ui_actions: List[Dict[str, Any]] = field(default_factory=list)  # screen actions for the browser (open_ui)
+    media: List[Dict[str, Any]] = field(default_factory=list)       # what media tools made (for the regenerate card)
 
     def headers(self) -> Dict[str, str]:
         return {"x-user-id": self.user_id, "x-org-id": self.org_id, "x-user-role": self.role,
@@ -99,12 +100,31 @@ SPECS: List[Dict[str, Any]] = [
     {"name": "agent_runs", "description": "Recent runs of an agent with status and result summary.",
      "parameters": _obj({"agent_id": {"type": "string"}}, ["agent_id"])},
 ]
+# Media models users can pick (prices from RG_Billing pricing.yaml; "openai" = the platform's OpenAI image model).
+MEDIA_MODELS: Dict[str, List[Dict[str, str]]] = {
+    "image": [{"id": "openai", "label": "OpenAI Image (default)"},
+              {"id": "fal-ai/flux/schnell", "label": "Flux Schnell (fast, cheapest)"},
+              {"id": "fal-ai/flux/dev", "label": "Flux Dev"},
+              {"id": "fal-ai/flux-pro/v1.1", "label": "Flux Pro 1.1"},
+              {"id": "fal-ai/recraft/v3/text-to-image", "label": "Recraft v3"},
+              {"id": "fal-ai/ideogram/v3", "label": "Ideogram v3"}],
+    "video": [{"id": "fal-ai/kling-video/v3/standard/text-to-video", "label": "Kling v3 (default)"},
+              {"id": "fal-ai/minimax/hailuo-02/standard/text-to-video", "label": "Hailuo-02 (cheapest)"},
+              {"id": "fal-ai/veo3/fast", "label": "Veo 3 Fast"},
+              {"id": "fal-ai/kling-video/v2.1/master/text-to-video", "label": "Kling 2.1 Master (premium)"}],
+    "music": [{"id": "fal-ai/minimax-music/v2.6", "label": "MiniMax Music"}],
+    "speech": [{"id": "tts-1", "label": "Standard voice"}, {"id": "tts-1-hd", "label": "HD voice"}],
+}
+MEDIA_KIND = {"create_image": "image", "create_video": "video", "create_music": "music", "create_speech": "speech"}
+
 SPECS += [
-    {"name": "create_image", "description": "Generate an image from a description (uses credits).",
-     "parameters": _obj({"prompt": {"type": "string"}}, ["prompt"])},
+    {"name": "create_image", "description": "Generate an image from a description (uses credits). Default model unless the user names one.",
+     "parameters": _obj({"prompt": {"type": "string"}, "model": {"type": "string", "enum": [m["id"] for m in MEDIA_MODELS["image"]]}},
+                        ["prompt"])},
     {"name": "create_video", "description": "Generate a short video from a description (uses credits; takes a minute or two). "
      "If it returns a video_id that is still processing, call again with video_id to check.",
      "parameters": _obj({"prompt": {"type": "string"}, "aspect_ratio": {"type": "string", "enum": ["landscape", "portrait", "square"]},
+                         "model": {"type": "string", "enum": [m["id"] for m in MEDIA_MODELS["video"]]},
                          "video_id": {"type": "string"}}, ["prompt"])},
     {"name": "create_music", "description": "Generate a short music track from a description (uses credits).",
      "parameters": _obj({"prompt": {"type": "string"}}, ["prompt"])},
@@ -224,6 +244,18 @@ async def _valid_agent_tools(ctx: ToolContext, names: Optional[List[str]]) -> Op
     if unknown:
         raise ToolError(f"unknown agent tools {unknown}; use names from agent_tool_catalog")
     return mapped
+
+
+def _media_url(result: Any) -> Optional[str]:
+    if isinstance(result, dict):
+        for k in ("image_url", "video_url", "audio_url", "music_url", "url"):
+            if isinstance(result.get(k), str) and result[k]:
+                return result[k]
+        for v in result.values():
+            u = _media_url(v)
+            if u:
+                return u
+    return None
 
 
 async def _host_media(ctx: ToolContext, result: Any) -> Any:
@@ -359,7 +391,7 @@ async def _run(name: str, a: Dict[str, Any], ctx: ToolContext) -> Any:
         return [{k: r.get(k) for k in ("id", "status", "current_goal", "created_at", "completed_at", "error_message") if r.get(k)}
                 for r in (runs or [])[:10]] or "no runs yet"
     if name in MEDIA_TOOLS:
-        tool_input = {k: v for k, v in a.items() if v not in (None, "")}
+        tool_input = {k: v for k, v in a.items() if v not in (None, "") and not (k == "model" and v == "openai")}
         if name == "create_speech":
             tool_input.setdefault("model", "tts-1")
         async with httpx.AsyncClient(timeout=300) as c:
@@ -368,7 +400,12 @@ async def _run(name: str, a: Dict[str, Any], ctx: ToolContext) -> Any:
         data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"error": r.text[:300]}
         if r.status_code >= 400 or not data.get("success", True):
             raise ToolError(str(data.get("error") or data.get("detail") or data)[:400])
-        return await _host_media(ctx, data.get("result", data))
+        hosted = await _host_media(ctx, data.get("result", data))
+        url = _media_url(hosted)
+        if url:
+            ctx.media.append({"kind": MEDIA_KIND[name], "prompt": a.get("prompt") or a.get("text") or "",
+                              "model": a.get("model") or MEDIA_MODELS[MEDIA_KIND[name]][0]["id"], "url": url})
+        return hosted
     if name == "open_ui":
         if a.get("close"):
             action: Dict[str, Any] = {"type": "close_split"}

@@ -106,7 +106,7 @@ async def _finish(session: AsyncSession, ctx: tools.ToolContext, chat_id: str, m
                   provider: str, model: str) -> str:
     msg = ResonantChatMessage(chat_id=uuid.UUID(chat_id), role="assistant", content=reply or "(no reply)",
                               ai_provider=(provider or "assistant")[:50], hash=_hash(reply),
-                              meta_data={"model": model, "actions": ctx.actions} if (model or ctx.actions) else {})
+                              meta_data={k: v for k, v in {"model": model, "actions": ctx.actions, "media": ctx.media}.items() if v})
     session.add(msg)
     await session.commit()
     await session.refresh(msg)
@@ -139,7 +139,7 @@ async def message_stream(body: SendMessageRequest, request: Request, background:
                 reply, provider, model = ev["content"], ev["provider"], ev["model"]
         message_id = await _finish(session, ctx, chat_id, message, reply, provider, model)
         yield _sse({"event": "done", "content": reply, "message_id": message_id, "provider": provider or "assistant",
-                    "model": model, "chat_id": chat_id, "actions": ctx.actions})
+                    "model": model, "chat_id": chat_id, "actions": ctx.actions, "media": ctx.media})
         await tools.ingest(ctx, message, "user")
         await tools.ingest(ctx, reply, "assistant")
 
@@ -241,6 +241,49 @@ async def providers(request: Request):
         out.append({"id": pid, "name": name, "model": model, "models": models, "available": True,
                     "has_user_key": bool(user_key), "uses_credits": not user_key, "status": "online"})
     return {"providers": out, "default": out[0]["id"] if out else None}
+
+
+@router.get("/media-models")
+async def media_models(request: Request):
+    _identity(request)
+    return tools.MEDIA_MODELS
+
+
+class Regenerate(BaseModel):
+    chat_id: str
+    kind: str
+    prompt: str
+    model: str
+
+
+_KIND_TOOL = {"image": "create_image", "video": "create_video", "music": "create_music", "speech": "create_speech"}
+
+
+@router.post("/media/regenerate")
+async def media_regenerate(body: Regenerate, request: Request, session: AsyncSession = Depends(get_session)):
+    """Make the same prompt again with another model; the result is saved to the chat as a new message."""
+    user_id, org_id, role = _identity(request)
+    if body.kind not in _KIND_TOOL or body.model not in {m["id"] for m in tools.MEDIA_MODELS.get(body.kind, [])}:
+        raise HTTPException(status_code=422, detail="Unknown media kind or model")
+    chat = await _chat_for(session, user_id, org_id, body.chat_id, body.prompt)
+    if str(chat.id) != body.chat_id:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    ctx = tools.ToolContext(user_id=user_id, org_id=org_id, chat_id=body.chat_id, role=role)
+    args = {"text": body.prompt} if body.kind == "speech" else {"prompt": body.prompt}
+    args["model"] = body.model
+    result = await tools.execute(_KIND_TOOL[body.kind], args, ctx)
+    if not ctx.media:
+        raise HTTPException(status_code=502, detail=result[:300])
+    item = ctx.media[-1]
+    label = next((m["label"] for m in tools.MEDIA_MODELS[body.kind] if m["id"] == body.model), body.model)
+    content = (f"![{body.prompt[:80]}]({item['url']})" if body.kind == "image" else f"[{body.kind} ({label})]({item['url']})") + \
+              f"\n\n_{label}_"
+    msg = ResonantChatMessage(chat_id=chat.id, role="assistant", content=content, ai_provider="media",
+                              meta_data={"media": ctx.media})
+    session.add(msg)
+    await session.commit()
+    await session.refresh(msg)
+    return {"message_id": str(msg.id), "content": content, "media": ctx.media}
 
 
 @router.get("/media/{media_id}")

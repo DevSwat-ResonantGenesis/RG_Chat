@@ -665,6 +665,7 @@ async def get_chat_history(
                 "generatedImages": (msg.meta_data or {}).get("generatedImages") if isinstance(msg.meta_data, dict) else None,
                 "webSearchResults": (msg.meta_data or {}).get("webSearchResults") if isinstance(msg.meta_data, dict) else None,
                 "toolResults": (msg.meta_data or {}).get("toolResults") if isinstance(msg.meta_data, dict) else None,
+                "media": (msg.meta_data or {}).get("media") if isinstance(msg.meta_data, dict) else None,
             }
             for msg in messages
         ]
