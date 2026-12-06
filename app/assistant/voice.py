@@ -31,7 +31,7 @@ from . import prompt, tools
 logger = logging.getLogger(__name__)
 
 OPENAI = "https://api.openai.com/v1"
-MODEL = os.getenv("VOICE_MODEL", "gpt-realtime-2.1")
+MODEL = os.getenv("VOICE_MODEL", "gpt-realtime-2.1-mini")  # ~3x cheaper per minute; set VOICE_MODEL to upgrade
 VOICE = os.getenv("VOICE_VOICE", "marin")
 TRANSCRIBE_MODEL = os.getenv("VOICE_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
 MAX_SECONDS = int(os.getenv("VOICE_MAX_SECONDS", "900"))        # hard stop per call (15 min)
