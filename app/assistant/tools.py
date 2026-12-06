@@ -1,0 +1,277 @@
+"""Tools the model calls itself (text and voice), executed server-side as the verified user.
+
+Every call runs with the caller's identity from the gateway (x-user-id), never from model arguments.
+Changing actions (create/update/delete/run/stop/schedule an agent) need confirmed=true AND a user
+confirmation as the latest user message; otherwise they return NOT DONE and nothing happens.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+MEMORY_URL = os.getenv("MEMORY_SERVICE_URL", "http://memory_service:8000")
+AGENTS_URL = os.getenv("AGENT_ENGINE_URL", "http://agent_engine_service:8000")
+DEFAULT_AGENT_PROVIDER = os.getenv("ASSISTANT_AGENT_PROVIDER", "openai")
+DEFAULT_AGENT_MODEL = os.getenv("ASSISTANT_AGENT_MODEL", "gpt-5.4-mini")
+MAX_RESULT_CHARS = 6000
+
+# A user message that confirms the action just proposed ("yes", "yes, do it", "go ahead and delete it").
+_CONFIRM = re.compile(r"^\W*(y|ya|yes|yeah|yep|yup|sure|ok|okay|confirm(ed)?|do it|go ahead|go for it|please do|"
+                      r"build it|create it|make it|delete it|remove it|run it|start it|stop it|schedule it|"
+                      r"let'?s do it|sounds good|absolutely|definitely|correct|that'?s right|si|sí|da|так|да)\b", re.I)
+
+
+@dataclass
+class ToolContext:
+    user_id: str
+    org_id: str
+    chat_id: Optional[str] = None
+    role: str = "user"
+    last_user_text: str = ""            # the user's latest message (text) or utterance (voice)
+    tavily_key: Optional[str] = None    # BYOK search key, if the user has one
+    actions: List[Dict[str, Any]] = field(default_factory=list)  # what changed, for the UI / audit
+
+    def headers(self) -> Dict[str, str]:
+        return {"x-user-id": self.user_id, "x-org-id": self.org_id, "x-user-role": self.role,
+                "Content-Type": "application/json"}
+
+
+def is_confirmation(text: str) -> bool:
+    return bool(_CONFIRM.match(text or ""))
+
+
+# ── specs ───────────────────────────────────────────────────────────────────────────────────────
+
+def _obj(props: Dict[str, Any], required: Optional[List[str]] = None) -> Dict[str, Any]:
+    return {"type": "object", "properties": props, "required": required or []}
+
+
+_CONFIRMED = {"type": "boolean", "description": "true only after the user explicitly said yes to this exact action"}
+_SCHEDULE = {"type": "object", "description": "When it runs: cron (5 fields, UTC, e.g. '0 8 * * 1' = Mondays 08:00) "
+             "or interval_seconds", "properties": {"cron": {"type": "string"}, "interval_seconds": {"type": "integer"}}}
+
+SPECS: List[Dict[str, Any]] = [
+    {"name": "web_search", "description": "Search the web for current information (news, prices, weather, releases, facts that change).",
+     "parameters": _obj({"query": {"type": "string"}, "news": {"type": "boolean", "description": "true for recent news"}}, ["query"])},
+    {"name": "read_url", "description": "Fetch and read a web page (full text) when a search snippet isn't enough.",
+     "parameters": _obj({"url": {"type": "string"}}, ["url"])},
+    {"name": "memory_search", "description": "Search this user's long-term memory (all earlier conversations) for something specific.",
+     "parameters": _obj({"query": {"type": "string"}}, ["query"])},
+    {"name": "remember", "description": "Save a fact the user explicitly asked you to remember.",
+     "parameters": _obj({"fact": {"type": "string"}}, ["fact"])},
+    {"name": "list_agents", "description": "List the user's agents (id, name, status, schedule).", "parameters": _obj({})},
+    {"name": "agent_details", "description": "One agent's configuration, schedules and recent runs.",
+     "parameters": _obj({"agent_id": {"type": "string"}}, ["agent_id"])},
+    {"name": "agent_tool_catalog", "description": "Tools an agent can be given (names and what they do). Check before create_agent.",
+     "parameters": _obj({"search": {"type": "string", "description": "optional filter, e.g. 'email' or 'search'"}})},
+    {"name": "create_agent", "description": "Create a new agent (after the user confirmed the plan). Optionally schedule it in the same call.",
+     "parameters": _obj({"name": {"type": "string"}, "goal": {"type": "string", "description": "what ONE run does (no recurrence words)"},
+                         "instructions": {"type": "string", "description": "optional extra system instructions for the agent"},
+                         "tools": {"type": "array", "items": {"type": "string"}},
+                         "schedule": _SCHEDULE, "confirmed": _CONFIRMED}, ["name", "goal", "tools", "confirmed"])},
+    {"name": "update_agent", "description": "Change an agent's name, goal, instructions, tools or status (active/paused).",
+     "parameters": _obj({"agent_id": {"type": "string"}, "name": {"type": "string"}, "goal": {"type": "string"},
+                         "instructions": {"type": "string"}, "tools": {"type": "array", "items": {"type": "string"}},
+                         "status": {"type": "string", "enum": ["active", "paused"]}, "confirmed": _CONFIRMED},
+                        ["agent_id", "confirmed"])},
+    {"name": "delete_agent", "description": "Delete an agent permanently.",
+     "parameters": _obj({"agent_id": {"type": "string"}, "confirmed": _CONFIRMED}, ["agent_id", "confirmed"])},
+    {"name": "run_agent", "description": "Start one run of an agent now (uses credits).",
+     "parameters": _obj({"agent_id": {"type": "string"}, "goal": {"type": "string", "description": "optional goal for this run; default = the agent's goal"},
+                         "confirmed": _CONFIRMED}, ["agent_id", "confirmed"])},
+    {"name": "stop_agent_run", "description": "Stop a running agent run.",
+     "parameters": _obj({"run_id": {"type": "string"}, "confirmed": _CONFIRMED}, ["run_id", "confirmed"])},
+    {"name": "schedule_agent", "description": "Add a schedule to an existing agent.",
+     "parameters": _obj({"agent_id": {"type": "string"}, "schedule": _SCHEDULE, "goal": {"type": "string"},
+                         "confirmed": _CONFIRMED}, ["agent_id", "schedule", "confirmed"])},
+    {"name": "agent_runs", "description": "Recent runs of an agent with status and result summary.",
+     "parameters": _obj({"agent_id": {"type": "string"}}, ["agent_id"])},
+]
+NEEDS_CONFIRMATION = {"create_agent", "update_agent", "delete_agent", "run_agent", "stop_agent_run", "schedule_agent"}
+
+
+def chat_tools() -> List[Dict[str, Any]]:
+    """OpenAI chat-completions format (the unified client converts for Anthropic/Gemini)."""
+    return [{"type": "function", "function": s} for s in SPECS]
+
+
+def realtime_tools() -> List[Dict[str, Any]]:
+    """OpenAI Realtime session format."""
+    return [{"type": "function", **s} for s in SPECS]
+
+
+# ── memory helpers (also used to build the prompt) ──────────────────────────────────────────────
+
+async def recall(ctx: ToolContext, query: str, limit: int = 8, scope: str = "all") -> List[str]:
+    """Dated memory lines for the prompt. scope: all (every conversation) | chat (this one) | off."""
+    if scope == "off" or not query.strip():
+        return []
+    body = {"query": query[:2000], "user_id": ctx.user_id, "org_id": ctx.org_id, "limit": limit,
+            "as_of": datetime.now(timezone.utc).isoformat()}
+    if scope == "chat" and ctx.chat_id:
+        body["session_id"] = ctx.chat_id
+    try:
+        async with httpx.AsyncClient(timeout=20) as c:
+            r = await c.post(f"{MEMORY_URL}/memory/hash-sphere/extract", json=body)
+        mems = r.json().get("memories", []) if r.status_code == 200 else []
+    except Exception as e:
+        logger.warning("memory recall failed: %s", e)
+        return []
+    return [f"- [{(m.get('timestamp') or '')[:10]}] {(m.get('content') or '')[:800]}" for m in mems if m.get("content")]
+
+
+async def ingest(ctx: ToolContext, content: str, role: str, source: str = "resonant-chat") -> None:
+    if not content.strip():
+        return
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            await c.post(f"{MEMORY_URL}/memory/ingest", json={
+                "user_id": ctx.user_id, "org_id": ctx.org_id, "chat_id": ctx.chat_id, "source": source,
+                "content": content[:8000], "metadata": {"role": role}})
+    except Exception as e:
+        logger.warning("memory ingest failed: %s", e)
+
+
+# ── executors ───────────────────────────────────────────────────────────────────────────────────
+
+def _clip(obj: Any) -> str:
+    s = obj if isinstance(obj, str) else json.dumps(obj, default=str)
+    return s if len(s) <= MAX_RESULT_CHARS else s[:MAX_RESULT_CHARS] + "…(truncated)"
+
+
+async def _agents(ctx: ToolContext, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Any:
+    async with httpx.AsyncClient(timeout=60) as c:
+        r = await c.request(method, f"{AGENTS_URL}/agents{path}", headers=ctx.headers(), json=body)
+    try:
+        data = r.json()
+    except Exception:
+        data = {"text": r.text[:500]}
+    if r.status_code >= 400:
+        detail = data.get("detail") or data.get("error") or data if isinstance(data, dict) else data
+        raise ToolError(f"agent service returned {r.status_code}: {str(detail)[:300]}")
+    return data
+
+
+class ToolError(Exception):
+    pass
+
+
+def _agent_brief(a: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: a.get(k) for k in ("id", "name", "status", "description", "model", "tools", "created_at") if a.get(k) is not None}
+
+
+async def _schedule(ctx: ToolContext, agent_id: str, schedule: Dict[str, Any], goal: str, name: str) -> Dict[str, Any]:
+    body: Dict[str, Any] = {"name": name[:80], "goal": goal}
+    if schedule.get("cron"):
+        body["cron_expression"] = schedule["cron"]
+    elif schedule.get("interval_seconds"):
+        body["interval_seconds"] = int(schedule["interval_seconds"])
+    else:
+        raise ToolError("schedule needs cron or interval_seconds")
+    return await _agents(ctx, "POST", f"/{agent_id}/schedules", body)
+
+
+async def execute(name: str, args: Dict[str, Any], ctx: ToolContext) -> str:
+    """Run one tool; always returns text for the model (errors included), never raises."""
+    try:
+        if name in NEEDS_CONFIRMATION and not (args.get("confirmed") is True and is_confirmation(ctx.last_user_text)):
+            return ("NOT DONE: this action needs the user's explicit confirmation. Tell them exactly what you will do "
+                    "and ask them to confirm; call again with confirmed=true only after their next message says yes.")
+        result = await _run(name, args, ctx)
+        if name in NEEDS_CONFIRMATION:
+            ctx.actions.append({"tool": name, "args": {k: v for k, v in args.items() if k != "confirmed"}, "ok": True})
+        return _clip(result)
+    except ToolError as e:
+        return f"FAILED: {e}"
+    except Exception as e:
+        logger.exception("tool %s failed", name)
+        return f"FAILED: {type(e).__name__}: {str(e)[:200]}"
+
+
+async def _run(name: str, a: Dict[str, Any], ctx: ToolContext) -> Any:
+    if name == "web_search":
+        from ..services.web_search import web_search as svc
+        results = await svc.search(a["query"], max_results=6, search_type="news" if a.get("news") else "general",
+                                   tavily_key=ctx.tavily_key)
+        return [{"title": r.title, "url": r.url, "snippet": (r.snippet or "")[:500],
+                 **({"date": r.published_date} if getattr(r, "published_date", None) else {})} for r in results] or "no results"
+    if name == "read_url":
+        async with httpx.AsyncClient(timeout=60) as c:
+            r = await c.post(f"{AGENTS_URL}/agents/tools/execute", headers=ctx.headers(),
+                             json={"tool_name": "fetch_url", "tool_input": {"url": a["url"]}, "user_id": ctx.user_id})
+        return r.json() if r.status_code == 200 else f"could not read the page ({r.status_code})"
+    if name == "memory_search":
+        return await recall(ctx, a["query"], limit=10) or "nothing found in memory"
+    if name == "remember":
+        await ingest(ctx, a["fact"], role="user", source="user-note")
+        return "saved to memory"
+    if name == "list_agents":
+        agents = await _agents(ctx, "GET", "/")
+        return [_agent_brief(x) for x in agents] if agents else "the user has no agents yet"
+    if name == "agent_details":
+        aid = a["agent_id"]
+        agent = await _agents(ctx, "GET", f"/{aid}")
+        out: Dict[str, Any] = {"agent": {k: agent.get(k) for k in ("id", "name", "status", "description", "system_prompt",
+                                                                    "model", "provider", "tools") if k in agent}}
+        for key, path in (("schedules", f"/{aid}/schedules"), ("recent_runs", f"/{aid}/sessions")):
+            try:
+                v = await _agents(ctx, "GET", path)
+                out[key] = v[:5] if isinstance(v, list) else v
+            except ToolError:
+                pass
+        return out
+    if name == "agent_tool_catalog":
+        tools = await _agents(ctx, "GET", "/available-tools")
+        q = (a.get("search") or "").lower()
+        rows = [{"name": t.get("id") or t.get("name"), "what": (t.get("description") or "")[:120],
+                 **({"needs": t["byok_provider"]} if t.get("byok_provider") else {})}
+                for t in tools if not q or q in json.dumps(t).lower()]
+        return rows[:80]
+    if name == "create_agent":
+        prompt = (a.get("instructions") or "").strip()
+        body = {"name": a["name"][:255], "description": a["goal"], "system_prompt": prompt or None,
+                "provider": DEFAULT_AGENT_PROVIDER, "model": DEFAULT_AGENT_MODEL, "temperature": 0.5,
+                "tool_mode": "manual" if a.get("tools") else "smart", "tools": a.get("tools") or None, "status": "active"}
+        agent = await _agents(ctx, "POST", "/", body)
+        out = {"created": _agent_brief(agent)}
+        if a.get("schedule"):
+            try:
+                out["schedule"] = await _schedule(ctx, agent["id"], a["schedule"], a["goal"], a["name"])
+            except ToolError as e:
+                out["schedule_failed"] = str(e)
+        return out
+    if name == "update_agent":
+        fields = {k: v for k, v in {"name": a.get("name"), "description": a.get("goal"), "system_prompt": a.get("instructions"),
+                                     "tools": a.get("tools"), "status": a.get("status")}.items() if v is not None}
+        if not fields:
+            raise ToolError("nothing to change")
+        return {"updated": await _agents(ctx, "PATCH", f"/{a['agent_id']}", fields)}
+    if name == "delete_agent":
+        await _agents(ctx, "DELETE", f"/{a['agent_id']}")
+        return {"deleted": a["agent_id"]}
+    if name == "run_agent":
+        goal = a.get("goal")
+        if not goal:
+            goal = (await _agents(ctx, "GET", f"/{a['agent_id']}")).get("description") or "Run your configured task."
+        run = await _agents(ctx, "POST", f"/{a['agent_id']}/sessions", {"goal": goal})
+        return {"started_run": {k: run.get(k) for k in ("id", "status", "current_goal")}}
+    if name == "stop_agent_run":
+        return {"stopped": await _agents(ctx, "POST", f"/sessions/{a['run_id']}/cancel")}
+    if name == "schedule_agent":
+        agent = await _agents(ctx, "GET", f"/{a['agent_id']}")
+        return {"scheduled": await _schedule(ctx, a["agent_id"], a["schedule"], a.get("goal") or agent.get("description") or "",
+                                             agent.get("name") or "schedule")}
+    if name == "agent_runs":
+        runs = await _agents(ctx, "GET", f"/{a['agent_id']}/sessions")
+        return [{k: r.get(k) for k in ("id", "status", "current_goal", "created_at", "completed_at", "error_message") if r.get(k)}
+                for r in (runs or [])[:10]] or "no runs yet"
+    raise ToolError(f"unknown tool {name}")

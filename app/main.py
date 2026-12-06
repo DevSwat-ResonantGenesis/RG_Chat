@@ -17,49 +17,6 @@ async def lifespan(app: FastAPI):
     # Import here to avoid circular imports
     from .routers.provider_status_ws import status_manager
     
-    # Auto-create new tables (hallucination_settings, knowledge_base_entries)
-    from .db import engine
-    from .models import (
-        Base, HallucinationSettings, KnowledgeBaseEntryDB,
-        ToolClassifierModel, ToolActiveSample,
-        AgentClassifierModel, AgentActiveSample,
-    )
-    from sqlalchemy import inspect as sa_inspect
-    async with engine.begin() as conn:
-        def _create_missing(sync_conn):
-            inspector = sa_inspect(sync_conn)
-            existing = set(inspector.get_table_names())
-            for table in [
-                HallucinationSettings.__table__,
-                KnowledgeBaseEntryDB.__table__,
-                ToolClassifierModel.__table__,
-                ToolActiveSample.__table__,
-                AgentClassifierModel.__table__,
-                AgentActiveSample.__table__,
-            ]:
-                if table.name not in existing:
-                    table.create(sync_conn)
-        await conn.run_sync(_create_missing)
-    
-    # Pre-train/load the ML tool classifier so no user hits cold-start
-    try:
-        from .services.tool_classifier import preload_tool_classifier
-        await preload_tool_classifier()
-    except Exception as e:
-        import logging
-        logging.getLogger(__name__).warning(f"Tool classifier preload failed (non-fatal): {e}")
-
-    # Pre-train/load the ML agent classifier (shares encoder with tool classifier)
-    try:
-        print("[MAIN] Attempting to preload agent classifier...", flush=True)
-        from .services.agent_classifier import preload_agent_classifier
-        await preload_agent_classifier()
-        print("[MAIN] Agent classifier preload completed", flush=True)
-    except Exception as e:
-        import logging
-        logging.getLogger(__name__).warning(f"Agent classifier preload failed (non-fatal): {e}")
-        print(f"[MAIN] Agent classifier preload failed: {e}", flush=True)
-
     # Start the provider status monitor loop
     monitor_task = asyncio.create_task(status_manager.monitor_loop())
     yield
@@ -109,18 +66,16 @@ async def status():
 
 # Include all routers
 from .routers.resonant_chat import router as resonant_chat_router
+from .assistant.routes import router as assistant_router
 from .routers.analytics import router as analytics_router
-from .routers.websocket import router as websocket_router
 from .routers.provider_status_ws import router as provider_status_router
-from .routers.tools import router as tools_router
 from .routers.owner_catalog import router as owner_catalog_router
 from .routers.ide_completions import router as ide_completions_router
 
+app.include_router(assistant_router)
 app.include_router(resonant_chat_router)
 app.include_router(analytics_router)
-app.include_router(websocket_router)
 app.include_router(provider_status_router)
-app.include_router(tools_router)
 app.include_router(owner_catalog_router)
 app.include_router(ide_completions_router)
 
