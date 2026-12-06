@@ -419,14 +419,24 @@ async def _extract_memories(
     agent_hash: Optional[str] = None,
     team_id: Optional[str] = None,
     session_id: Optional[str] = None,
+    scope: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Extract memories from memory service (RAG + Hash Sphere).
+
+    scope: "all" (default) recalls from all of this user's conversations; "chat" only this
+    conversation (session_id); "off" recalls nothing. Recall is always bound to user_id.
     
     Uses 3-level hierarchical memory:
     1. USER MEMORY (Global) - agent_hash=None
     2. TEAM MEMORY - agent_hash="team_{teamId}"
     3. AGENT MEMORY - agent_hash="{agent_hash}"
     """
+    scope = (scope or "all").lower()
+    if scope == "off":
+        return []
+    if scope != "chat":
+        session_id = None  # cache key + payload: cross-conversation
+
     rag_memories = []
     sphere_memories = []
     
@@ -484,8 +494,9 @@ async def _extract_memories(
                 "user_id": valid_user_id,
                 "org_id": org_id,
                 "agent_hash": effective_agent_hash,
-                # No session_id: long-term memory spans ALL of the user's conversations (the current one is
-                # already in context). The old per-conversation filter was a workaround for a ranking bug.
+                # Default scope "all": long-term memory spans ALL of this user's conversations (never other
+                # users'). The user can narrow it to this conversation ("chat") or turn it off in the UI.
+                "session_id": session_id,
                 "min_score": _MEMORY_MIN_SCORE,     # PATCH A: relevance floor
                 "limit": 25,
                 # Extraction methods in priority order
@@ -1107,7 +1118,7 @@ async def stream_message(
         _memory_task = _asyncio.create_task(_extract_memories(
             user_id=user_id, org_id=org_id, message=safe_message,
             agent_hash=request_body.agent_hash, team_id=request_body.teamId,
-            session_id=chat_id,
+            session_id=chat_id, scope=request_body.memory_scope,
         ))
 
     async def _generate_events():
@@ -1272,7 +1283,7 @@ async def stream_message(
                 memories = await _extract_memories(
                     user_id=user_id, org_id=org_id, message=safe_message,
                     agent_hash=request_body.agent_hash, team_id=request_body.teamId,
-                    session_id=chat_id,
+                    session_id=chat_id, scope=request_body.memory_scope,
                 )
             print(f"[STREAM-MEMORY] Extracted {len(memories)} memories", flush=True)
             history_msgs = recent_messages[:-1]
@@ -2143,7 +2154,7 @@ async def send_message(
         message=safe_user_message,
         agent_hash=request_body.agent_hash,
         team_id=request_body.teamId,
-        session_id=chat_id,
+        session_id=chat_id, scope=request_body.memory_scope,
     )
     print(f"[MEMORY] Retrieved {len(memories)} memories for user={user_id}", flush=True)
 

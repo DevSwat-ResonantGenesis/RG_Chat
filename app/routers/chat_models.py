@@ -26,6 +26,9 @@ class SendMessageRequest(BaseModel):
     images: Optional[List[Dict[str, Any]]] = None  # Base64 images for vision models: [{type, data, name}]
     code_selection: Optional[Dict[str, Any]] = None
     isolate_anchors: Optional[bool] = False
+    # Long-term memory recall: "all" (default, every past conversation of THIS user), "chat" (this
+    # conversation only), "off" (no recall). Set from the user's memory toggle in the chat UI.
+    memory_scope: Optional[str] = None
     enabled_tool_ids: Optional[List[str]] = None  # Frontend tool toggles — overrides server defaults when provided
     client_timezone: Optional[str] = None  # IANA tz from the browser (Intl.DateTimeFormat), e.g. "Europe/Warsaw"
     # IDE Chat Integration
