@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -225,6 +226,26 @@ async def _valid_agent_tools(ctx: ToolContext, names: Optional[List[str]]) -> Op
     return mapped
 
 
+async def _host_media(ctx: ToolContext, result: Any) -> Any:
+    """Replace inline data: URLs (base64 images/audio) with a short owner-only link the model can show."""
+    import base64
+    if isinstance(result, dict):
+        return {k: await _host_media(ctx, v) for k, v in result.items()}
+    if isinstance(result, list):
+        return [await _host_media(ctx, v) for v in result]
+    if isinstance(result, str) and result.startswith("data:") and ";base64," in result[:80]:
+        header, b64 = result.split(",", 1)
+        mime = header[5:].split(";")[0] or "application/octet-stream"
+        from ..db import async_session_factory
+        from ..models import ChatMedia
+        async with async_session_factory() as s:
+            m = ChatMedia(user_id=uuid.UUID(ctx.user_id), mime=mime, data=base64.b64decode(b64))
+            s.add(m)
+            await s.commit()
+            return f"/api/resonant-chat/media/{m.id}"
+    return result
+
+
 def _agent_brief(a: Dict[str, Any]) -> Dict[str, Any]:
     return {k: a.get(k) for k in ("id", "name", "status", "description", "model", "tools", "created_at") if a.get(k) is not None}
 
@@ -347,7 +368,7 @@ async def _run(name: str, a: Dict[str, Any], ctx: ToolContext) -> Any:
         data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"error": r.text[:300]}
         if r.status_code >= 400 or not data.get("success", True):
             raise ToolError(str(data.get("error") or data.get("detail") or data)[:400])
-        return data.get("result", data)
+        return await _host_media(ctx, data.get("result", data))
     if name == "open_ui":
         if a.get("close"):
             action: Dict[str, Any] = {"type": "close_split"}

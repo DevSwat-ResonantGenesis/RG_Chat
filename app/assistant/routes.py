@@ -243,6 +243,22 @@ async def providers(request: Request):
     return {"providers": out, "default": out[0]["id"] if out else None}
 
 
+@router.get("/media/{media_id}")
+async def media(media_id: str, request: Request, session: AsyncSession = Depends(get_session)):
+    """Generated media, for its owner only."""
+    from fastapi.responses import Response
+    from ..models import ChatMedia
+    user_id, _, _ = _identity(request)
+    try:
+        row = (await session.execute(select(ChatMedia).where(ChatMedia.id == uuid.UUID(media_id),
+                                                             ChatMedia.user_id == uuid.UUID(user_id)))).scalar_one_or_none()
+    except ValueError:
+        row = None
+    if not row:
+        raise HTTPException(status_code=404, detail="Not found")
+    return Response(content=row.data, media_type=row.mime, headers={"Cache-Control": "private, max-age=86400"})
+
+
 # ── live voice ───────────────────────────────────────────────────────────────────────────────────
 
 class VoiceConnect(BaseModel):

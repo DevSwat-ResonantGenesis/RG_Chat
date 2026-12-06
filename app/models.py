@@ -233,3 +233,15 @@ class AgentActiveSample(Base):
     probabilities = Column(JSON, default={})
     user_id = Column(String(255), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+
+class ChatMedia(Base):
+    """Media the assistant generated (images, speech...), served at /resonant-chat/media/{id} to its owner."""
+    __tablename__ = "chat_media"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), index=True, nullable=False)
+    mime = Column(String(100), nullable=False)
+    data = Column(LargeBinary, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
