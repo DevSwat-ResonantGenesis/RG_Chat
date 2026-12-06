@@ -135,6 +135,24 @@ SPECS += [
 MEDIA_TOOLS = {"create_image": "generate_image", "create_video": "generate_video", "create_music": "generate_music",
                "create_speech": "generate_audio"}
 
+GATEWAY_URL = os.getenv("GATEWAY_URL", "http://gateway:8000")
+SPECS += [
+    {"name": "computer_status", "description": "Check whether the user's computer is connected through the Resonant app, and what it can do.",
+     "parameters": _obj({})},
+    {"name": "computer_run", "description": "Run a shell command on the user's computer (Resonant app). Say the exact command first and "
+     "wait for their yes (confirmed=true). Prefer read-only commands; never destructive ones without spelling out the effect.",
+     "parameters": _obj({"command": {"type": "string"}, "cwd": {"type": "string"}, "confirmed": _CONFIRMED}, ["command", "confirmed"])},
+    {"name": "computer_claude_code", "description": "Give a coding task to Claude Code on the user's computer (runs `claude -p` in a folder "
+     "and returns its answer). Confirm the task and folder first (confirmed=true).",
+     "parameters": _obj({"prompt": {"type": "string"}, "cwd": {"type": "string"}, "confirmed": _CONFIRMED}, ["prompt", "confirmed"])},
+    {"name": "computer_screenshot", "description": "Take a screenshot of the user's computer screen when they ask to see it.",
+     "parameters": _obj({})},
+    {"name": "computer_local_models", "description": "List the local AI models (Ollama / LM Studio) on the user's computer.",
+     "parameters": _obj({})},
+]
+COMPUTER_ACTIONS = {"computer_status": "system.info", "computer_run": "shell.run", "computer_claude_code": "claude.run",
+                    "computer_screenshot": "screen.capture", "computer_local_models": "llm.models"}
+
 UI_PANELS = ["agents", "agent", "memory", "terminal", "code", "preview", "visualizer", "state_physics"]
 UI_PAGES = {
     "agents": "/agents", "agent_templates": "/agent-templates", "run_history": "/execution-history",
@@ -160,7 +178,8 @@ SPECS += [
                          "query": {"type": "object"}, "body": {"type": "object"}, "confirmed": _CONFIRMED},
                         ["service", "method", "path"])},
 ]
-NEEDS_CONFIRMATION = {"create_agent", "update_agent", "delete_agent", "run_agent", "stop_agent_run", "schedule_agent"}
+NEEDS_CONFIRMATION = {"create_agent", "update_agent", "delete_agent", "run_agent", "stop_agent_run", "schedule_agent",
+                      "computer_run", "computer_claude_code"}
 
 
 def chat_tools() -> List[Dict[str, Any]]:
@@ -406,6 +425,20 @@ async def _run(name: str, a: Dict[str, Any], ctx: ToolContext) -> Any:
             ctx.media.append({"kind": MEDIA_KIND[name], "prompt": a.get("prompt") or a.get("text") or "",
                               "model": a.get("model") or MEDIA_MODELS[MEDIA_KIND[name]][0]["id"], "url": url})
         return hosted
+    if name in COMPUTER_ACTIONS:
+        params = {k: v for k, v in a.items() if k in ("command", "cwd", "prompt") and v}
+        async with httpx.AsyncClient(timeout=1900) as c:
+            r = await c.post(f"{GATEWAY_URL}/api/v1/devices/call",
+                             headers={"x-internal-service-key": os.getenv("AUTH_INTERNAL_SERVICE_KEY") or os.getenv("INTERNAL_SERVICE_KEY", "")},
+                             json={"user_id": ctx.user_id, "action": COMPUTER_ACTIONS[name], "params": params})
+        data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"ok": False, "error": r.text[:200]}
+        if not data.get("ok"):
+            raise ToolError(data.get("error") or "the computer did not complete the request")
+        if name == "computer_screenshot":
+            data = await _host_media(ctx, data)
+            if data.get("image_url"):
+                ctx.media.append({"kind": "image", "prompt": "screenshot", "model": "screen", "url": data["image_url"]})
+        return data
     if name == "open_ui":
         if a.get("close"):
             action: Dict[str, Any] = {"type": "close_split"}
