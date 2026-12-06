@@ -34,7 +34,7 @@ OPENAI = "https://api.openai.com/v1"
 MODEL = os.getenv("VOICE_MODEL", "gpt-realtime-2.1")
 VOICE = os.getenv("VOICE_VOICE", "marin")
 TRANSCRIBE_MODEL = os.getenv("VOICE_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
-MAX_SECONDS = int(os.getenv("VOICE_MAX_SECONDS", "1200"))       # hard stop per call (20 min)
+MAX_SECONDS = int(os.getenv("VOICE_MAX_SECONDS", "900"))        # hard stop per call (15 min)
 HOLD_CREDITS = int(os.getenv("VOICE_HOLD_CREDITS", "2000"))      # rolling hold; re-reserved as it's used
 
 
@@ -209,6 +209,12 @@ async def _sideband(call: Call, key: str) -> None:
                         await _charge(call, ws, {"kind": "llm", "provider": "openai", "model": TRANSCRIBE_MODEL,
                                                  "prompt_tokens": int(u.get("input_tokens", 0) or 0),
                                                  "completion_tokens": int(u.get("output_tokens", 0) or 0)})
+                elif t == "conversation.item.done" and (ev.get("item") or {}).get("role") == "user":
+                    typed = " ".join(c.get("text", "") for c in (ev["item"].get("content") or [])
+                                     if c.get("type") == "input_text").strip()
+                    if typed:  # typed into the chat during a call (speech arrives as a transcription event)
+                        call.ctx.last_user_text = typed
+                        asyncio.create_task(_save(call, "user", typed))
                 elif t in ("response.output_audio_transcript.done", "response.audio_transcript.done"):
                     asyncio.create_task(_save(call, "assistant", ev.get("transcript") or ""))
                 elif t == "response.function_call_arguments.done":
