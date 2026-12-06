@@ -26,9 +26,44 @@ DEFAULT_AGENT_MODEL = os.getenv("ASSISTANT_AGENT_MODEL", "gpt-5.4-mini")
 MAX_RESULT_CHARS = 6000
 
 # A user message that confirms the action just proposed ("yes", "yes, do it", "go ahead and delete it").
-_CONFIRM = re.compile(r"^\W*(y|ya|yes|yeah|yep|yup|sure|ok|okay|confirm(ed)?|do it|go ahead|go for it|please do|"
-                      r"build it|create it|make it|delete it|remove it|run it|start it|stop it|schedule it|"
-                      r"let'?s do it|sounds good|absolutely|definitely|correct|that'?s right|si|sí|da|так|да)\b", re.I)
+_CONFIRM = re.compile(
+    r"^\W*(y|ya|yah|yea|yeah|yeh|yep|yup|yes+|ies|yees|jes|ok|okay|okey|k|sure|alright|all right|confirm(ed)?|affirmative|"
+    r"do it|go|go ahead|go for it|please do|please|run it|build it|create it|make it|delete it|remove it|start it|stop it|"
+    r"schedule it|send it|type it|let'?s do it|let'?s go|sounds good|absolutely|definitely|correct|that'?s right|right|"
+    r"si|sí|da|ja|oui|так|да|uh[- ]?huh|mm[- ]?hmm)\b", re.I)
+_NEGATION = re.compile(r"\b(no|not|don'?t|do not|stop|cancel|wait|never|nope)\b", re.I)
+
+# Shell commands that only read: run without asking (each part of a pipeline must be read-only, no redirection).
+_READ_ONLY = {"ls", "pwd", "ps", "df", "du", "whoami", "uname", "cat", "head", "tail", "grep", "egrep", "rg", "wc", "which",
+              "where", "echo", "date", "uptime", "hostname", "id", "pgrep", "sw_vers", "system_profiler", "top", "env",
+              "printenv", "file", "stat", "tree", "sort", "uniq", "cut", "awk", "sed", "less", "more", "type", "lsof",
+              "ifconfig", "ip", "netstat", "free", "vm_stat", "defaults", "mdfind", "find", "git", "brew", "python3",
+              "node", "npm", "pip", "pip3", "claude"}
+_GIT_READ = {"status", "log", "diff", "show", "branch", "remote", "rev-parse", "describe", "tag", "config"}
+_TOOL_READ = {"brew": {"list", "info", "search", "--version"}, "npm": {"ls", "list", "view", "-v", "--version"},
+              "pip": {"list", "show", "--version"}, "pip3": {"list", "show", "--version"}, "python3": {"--version", "-V"},
+              "node": {"--version", "-v"}, "claude": {"--version", "-v"}, "defaults": {"read"}}
+
+
+def is_read_only_command(cmd: str) -> bool:
+    if not cmd or re.search(r"[<>`]|\$\(|\bsudo\b|\brm\b|\bmv\b|\bchmod\b|\bkill", cmd):
+        return False
+    for part in re.split(r"\|\||&&|;|\|", cmd):
+        words = part.strip().split()
+        if not words:
+            continue
+        head = words[0].split("/")[-1]
+        if head not in _READ_ONLY:
+            return False
+        if head == "git" and (len(words) < 2 or words[1] not in _GIT_READ):
+            return False
+        if head in _TOOL_READ and (len(words) < 2 or words[1] not in _TOOL_READ[head]):
+            return False
+        if head == "find" and re.search(r"-(delete|exec|ok|fprint)", part):
+            return False
+        if head == "sed" and re.search(r"\s-i", part):
+            return False
+    return True
 
 
 @dataclass
@@ -49,7 +84,10 @@ class ToolContext:
 
 
 def is_confirmation(text: str) -> bool:
-    return bool(_CONFIRM.match(text or ""))
+    """The user's latest message confirms the proposed action: an affirmative opener (speech-to-text spellings
+    such as "Ies." included) and no negation."""
+    t = (text or "").strip()
+    return bool(_CONFIRM.match(t)) and not _NEGATION.search(t.split(",")[0])
 
 
 # ── specs ───────────────────────────────────────────────────────────────────────────────────────
@@ -158,6 +196,19 @@ SPECS += [
                          "url": {"type": "string"}, "selector": {"type": "string"}, "text": {"type": "string"},
                          "label": {"type": "string"}, "value": {"type": "string"}, "secret": {"type": "string"},
                          "submit": {"type": "boolean"}, "confirmed": _CONFIRMED}, ["action"])},
+    {"name": "computer_claude_read", "description": "Read the latest messages of a Claude Code session on the user's computer "
+     "(e.g. after typing into it with computer_terminal), to see its reply.",
+     "parameters": _obj({"session_id": {"type": "string"}, "last": {"type": "integer"}}, ["session_id"])},
+    {"name": "computer_open", "description": "Open a website in the user's normal browser, or open an app (e.g. 'ChatGPT', "
+     "'Safari', 'Visual Studio Code') on their computer.",
+     "parameters": _obj({"url": {"type": "string"}, "app": {"type": "string"}})},
+    {"name": "computer_terminal", "description": "The user's Terminal (macOS). action=open: open a new Terminal window running a "
+     "command in a folder (e.g. `claude --resume <session_id>` to open that Claude Code session interactively). action=type: type "
+     "text into the front Terminal/iTerm window and press Enter (reaches whatever runs there, e.g. an open Claude Code "
+     "session); type needs the user's yes first (confirmed=true).",
+     "parameters": _obj({"action": {"type": "string", "enum": ["open", "type"]}, "command": {"type": "string"},
+                         "cwd": {"type": "string"}, "text": {"type": "string"}, "enter": {"type": "boolean"},
+                         "confirmed": _CONFIRMED}, ["action"])},
     {"name": "computer_vault_names", "description": "Names of the secrets stored in the user's local vault (values are never shown).",
      "parameters": _obj({})},
     {"name": "computer_screenshot", "description": "Take a screenshot of the user's computer screen when they ask to see it.",
@@ -165,7 +216,7 @@ SPECS += [
     {"name": "computer_local_models", "description": "List the local AI models (Ollama / LM Studio) on the user's computer.",
      "parameters": _obj({})},
 ]
-COMPUTER_ACTIONS = {"computer_vault_names": "vault.names", "computer_claude_sessions": "claude.sessions", "computer_status": "system.info", "computer_run": "shell.run", "computer_claude_code": "claude.run",
+COMPUTER_ACTIONS = {"computer_claude_read": "claude.read", "computer_open": "desktop.open", "computer_vault_names": "vault.names", "computer_claude_sessions": "claude.sessions", "computer_status": "system.info", "computer_run": "shell.run", "computer_claude_code": "claude.run",
                     "computer_screenshot": "screen.capture", "computer_local_models": "llm.models"}
 
 UI_PANELS = ["agents", "agent", "memory", "terminal", "code", "preview", "visualizer", "state_physics"]
@@ -331,7 +382,10 @@ async def execute(name: str, args: Dict[str, Any], ctx: ToolContext) -> str:
     """Run one tool; always returns text for the model (errors included), never raises."""
     try:
         mutating = (name in NEEDS_CONFIRMATION or (name == "call_platform" and str(args.get("method", "GET")).upper() != "GET")
-                    or (name == "computer_browser" and args.get("action") in ("click", "type", "fill_secret")))
+                    or (name == "computer_browser" and args.get("action") in ("click", "type", "fill_secret"))
+                    or (name == "computer_terminal" and args.get("action") == "type"))
+        if name == "computer_run" and is_read_only_command(str(args.get("command") or "")):
+            mutating = False  # reading (ps, ls, df, git status...) doesn't need a yes
         if mutating and not (args.get("confirmed") is True and is_confirmation(ctx.last_user_text)):
             return ("NOT DONE: this action needs the user's explicit confirmation. Tell them exactly what you will do "
                     "and ask them to confirm; call again with confirmed=true only after their next message says yes.")
@@ -445,10 +499,12 @@ async def _run(name: str, a: Dict[str, Any], ctx: ToolContext) -> Any:
             ctx.media.append({"kind": MEDIA_KIND[name], "prompt": a.get("prompt") or a.get("text") or "",
                               "model": a.get("model") or MEDIA_MODELS[MEDIA_KIND[name]][0]["id"], "url": url})
         return hosted
-    if name in COMPUTER_ACTIONS or name == "computer_browser":
-        device_action = f"browser.{a.get('action')}" if name == "computer_browser" else COMPUTER_ACTIONS[name]
+    if name in COMPUTER_ACTIONS or name in ("computer_browser", "computer_terminal"):
+        device_action = (f"browser.{a.get('action')}" if name == "computer_browser" else
+                         f"terminal.{a.get('action')}" if name == "computer_terminal" else COMPUTER_ACTIONS[name])
         params = {k: v for k, v in a.items() if k in ("command", "cwd", "prompt", "session_id", "continue_latest", "limit",
-                                                     "url", "selector", "text", "label", "value", "secret", "submit") and v}
+                                                     "url", "selector", "text", "label", "value", "secret", "submit",
+                                                     "app", "enter", "last") and v is not None and v != ""}
         async with httpx.AsyncClient(timeout=1900) as c:
             r = await c.post(f"{GATEWAY_URL}/api/v1/devices/call",
                              headers={"x-internal-service-key": os.getenv("AUTH_INTERNAL_SERVICE_KEY") or os.getenv("INTERNAL_SERVICE_KEY", "")},
