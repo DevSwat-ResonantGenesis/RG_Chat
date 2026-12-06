@@ -18,6 +18,9 @@ from rg_llm import metering
 logger = logging.getLogger(__name__)
 
 CHAT_HOLD_CREDITS = int(os.getenv("CHAT_MESSAGE_HOLD_CREDITS", "500"))
+# Below the full hold, hold whatever is left (settle charges the measured cost and tolerates a small
+# overage), so a user with e.g. 300 credits can still chat. Refuse only below this floor.
+CHAT_MIN_HOLD_CREDITS = int(os.getenv("CHAT_MESSAGE_MIN_HOLD_CREDITS", "1"))
 BILLED_PATHS = {"/resonant-chat/message", "/resonant-chat/message/stream"}
 PRIVILEGED_ROLES = {"platform_owner", "platform_dev", "system", "admin"}
 
@@ -99,7 +102,13 @@ class ChatBillingMiddleware:
         if not user_id or _privileged(headers):
             return await self.app(scope, receive, send)
         try:
-            hold = await reserve(user_id, CHAT_HOLD_CREDITS, f"chat:{uuid.uuid4()}")
+            try:
+                hold = await reserve(user_id, CHAT_HOLD_CREDITS, f"chat:{uuid.uuid4()}")
+            except InsufficientCredits as e:
+                available = int(e.body.get("available") or 0)
+                if available < CHAT_MIN_HOLD_CREDITS:
+                    raise
+                hold = await reserve(user_id, available, f"chat:{uuid.uuid4()}")
         except InsufficientCredits as e:
             return await _send_json(send, 402, {
                 "error": "insufficient_credits", "detail": "Not enough credits. Top up or change plan to continue.",
