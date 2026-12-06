@@ -108,7 +108,9 @@ class ChatBillingMiddleware:
                 available = int(e.body.get("available") or 0)
                 if available < CHAT_MIN_HOLD_CREDITS:
                     raise
-                hold = await reserve(user_id, available, f"chat:{uuid.uuid4()}")
+                # Hold only half of what is left: the message may call the architect or an agent,
+                # which place their own holds and must not find the balance already fully held.
+                hold = await reserve(user_id, max(CHAT_MIN_HOLD_CREDITS, available // 2), f"chat:{uuid.uuid4()}")
         except InsufficientCredits as e:
             return await _send_json(send, 402, {
                 "error": "insufficient_credits", "detail": "Not enough credits. Top up or change plan to continue.",
