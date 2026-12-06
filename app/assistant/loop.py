@@ -54,6 +54,22 @@ async def run(
     norm = _ALIASES.get((provider or "").lower(), (provider or "").lower()) or None
     keys = {k: v for k, v in (user_keys or {}).items() if not k.startswith("__")} or None
 
+    # The user's own local model (Ollama / LM Studio) through the gateway's tunnel to their browser. Local models
+    # get the same prompt, memory and history, but no tools.
+    if norm in ("local", "codellama", "ollama"):
+        from ..domain.provider.facade import _stream_local
+        out = ""
+        try:
+            async for ev in _stream_local(messages, model or "", ctx.user_id):
+                if ev.get("type") == "chunk" and ev.get("content"):
+                    out += ev["content"]
+                    yield {"type": "chunk", "content": ev["content"]}
+        except Exception as e:
+            yield {"type": "error", "error": f"Local model unavailable: {str(e)[:200]}"}
+            return
+        yield {"type": "done", "content": collapse_repeat(out), "provider": "local", "model": model or "local"}
+        return
+
     text, final_text, used_provider, used_model = "", "", "", ""
     for _round in range(MAX_ROUNDS):
         req = LLMRequest(messages=messages, provider=norm, model=model or "", temperature=0.6, max_tokens=4096,
