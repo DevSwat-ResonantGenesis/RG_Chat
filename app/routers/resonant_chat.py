@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import os
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from uuid import UUID, uuid4
 import asyncio
@@ -484,7 +484,8 @@ async def _extract_memories(
                 "user_id": valid_user_id,
                 "org_id": org_id,
                 "agent_hash": effective_agent_hash,
-                "session_id": session_id,           # PATCH B: conversation scope
+                # No session_id: long-term memory spans ALL of the user's conversations (the current one is
+                # already in context). The old per-conversation filter was a workaround for a ranking bug.
                 "min_score": _MEMORY_MIN_SCORE,     # PATCH A: relevance floor
                 "limit": 25,
                 # Extraction methods in priority order
@@ -749,16 +750,21 @@ Format all responses with Markdown. The chat UI renders full Markdown with synta
     # Add memory context with quality filter
     if memories:
         print(f"[MEMORY-CONTEXT] Injecting {len(memories)} memories into context", flush=True)
-        memory_context = "RELEVANT MEMORIES FROM USER'S HASH SPHERE:\n"
+        memory_context = (
+            "LONG-TERM MEMORY (from your past conversations with this user; each line starts with the date it happened):\n"
+            "Use these to personalize your answer: build on the user's preferences, possessions, plans and past experiences. "
+            "If memories conflict, the most recent one is the current truth. Use the dates for time questions "
+            "(today is " + datetime.now(timezone.utc).strftime("%Y-%m-%d") + "). Don't mention memories that aren't relevant.\n"
+        )
         mem_count = 0
-        for mem in memories[:5]:
+        for mem in memories[:8]:
             content = mem.get("content", "") or mem.get("anchor_text", "")
             if not content or len(content.strip()) < 15 or content.startswith("ENC2:"):
                 print(f"[MEMORY-CONTEXT] Skipping memory: len={len(content)}, starts_with_ENC2={content.startswith('ENC2:') if content else False}", flush=True)
                 continue
             mem_count += 1
-            score = mem.get("hybrid_score", 0)
-            memory_context += f"{mem_count}. [{score:.2f}] {content[:300]}\n"
+            when = (mem.get("timestamp") or "")[:10] or "undated"
+            memory_context += f"- [{when}] {content[:800]}\n"
 
         print(f"[MEMORY-CONTEXT] Added {mem_count} memories to context", flush=True)
         if mem_count > 0:
