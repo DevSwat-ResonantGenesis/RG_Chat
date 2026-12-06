@@ -14,6 +14,21 @@ logger = logging.getLogger(__name__)
 MAX_ROUNDS = 6
 
 
+def collapse_repeat(text: str) -> str:
+    """gpt-5.4-mini sometimes emits its whole answer twice in one stream (seen at any temperature).
+    If the text is one block repeated back to back, keep it once."""
+    t = text.strip()
+    if len(t) < 80:
+        return t
+    head = t[:60]
+    p = t.find(head, 1)
+    while p != -1:
+        if t[:p].strip() == t[p:].strip():
+            return t[:p].strip()
+        p = t.find(head, p + 1)
+    return t
+
+
 async def run(
     message: str,
     history: List[Dict[str, str]],
@@ -84,4 +99,4 @@ async def run(
         text += "\n\n(I stopped after several tool steps; tell me if you want me to continue.)"
     # Text written before a tool call is usually a draft the model rewrites after the result: keep only the
     # final answer (the UI replaces the streamed text with this on "done").
-    yield {"type": "done", "content": (final_text or text).strip(), "provider": used_provider, "model": used_model}
+    yield {"type": "done", "content": collapse_repeat(final_text or text), "provider": used_provider, "model": used_model}
