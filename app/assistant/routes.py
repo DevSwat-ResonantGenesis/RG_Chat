@@ -4,9 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import re
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -160,6 +165,82 @@ async def message(body: SendMessageRequest, request: Request, background: Backgr
     return ResonantChatResponse(
         message=MessageData(id=message_id, role="assistant", content=reply, timestamp=datetime.now(timezone.utc).isoformat()),
         aiProvider=provider or "assistant", llmProvider=provider or None, chatId=chat_id, memoryUpdated=True)
+
+
+# ── providers & models (live, only what this user can actually use) ──────────────────────────────
+
+_PROVIDERS = {
+    # id: (display name, base url, auth style)
+    "openai": ("OpenAI", "https://api.openai.com/v1", "bearer"),
+    "anthropic": ("Claude", "https://api.anthropic.com/v1", "anthropic"),
+    "google": ("Gemini", "https://generativelanguage.googleapis.com/v1beta", "google"),
+    "groq": ("Groq", "https://api.groq.com/openai/v1", "bearer"),
+    "deepseek": ("DeepSeek", "https://api.deepseek.com/v1", "bearer"),
+    "mistral": ("Mistral", "https://api.mistral.ai/v1", "bearer"),
+    "together": ("Together AI", "https://api.together.xyz/v1", "bearer"),
+    "fireworks": ("Fireworks AI", "https://api.fireworks.ai/inference/v1", "bearer"),
+    "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1", "bearer"),
+    "xai": ("xAI Grok", "https://api.x.ai/v1", "bearer"),
+}
+_NOT_CHAT = re.compile(r"realtime|audio|tts|transcribe|whisper|image|dall-e|embedding|moderation|search|"
+                       r"computer-use|codex|translate|instruct|babbage|davinci|-\d{4}-\d{2}-\d{2}$|guard|vision-preview", re.I)
+_model_cache: Dict[str, Tuple[float, List[str]]] = {}
+
+
+async def _live_models(provider: str, key: str) -> List[str]:
+    cache_key = f"{provider}:{hashlib.sha256(key.encode()).hexdigest()[:12]}"
+    hit = _model_cache.get(cache_key)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    name, base, auth = _PROVIDERS[provider]
+    headers, params = {}, {}
+    if auth == "bearer":
+        headers["Authorization"] = f"Bearer {key}"
+    elif auth == "anthropic":
+        headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
+    else:
+        params["key"] = key
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.get(f"{base}/models", headers=headers, params=params)
+        data = r.json() if r.status_code == 200 else {}
+    except Exception:
+        data = {}
+    items = data.get("data") or data.get("models") or []
+    ids = []
+    for m in items:
+        mid = (m.get("id") or m.get("name") or "").replace("models/", "")
+        if provider == "google" and "generateContent" not in (m.get("supportedGenerationMethods") or []):
+            continue
+        if mid and not _NOT_CHAT.search(mid):
+            ids.append(mid)
+    if provider == "openai":
+        ids = [i for i in ids if re.match(r"(gpt-[45]|o[1-9])", i)]
+    ids = sorted(set(ids), key=lambda x: (not x.startswith(("gpt-5", "claude", "gemini-2.5", "gemini-3")), x), reverse=False)
+    _model_cache[cache_key] = (time.time(), ids)
+    return ids
+
+
+@router.get("/providers")
+async def providers(request: Request):
+    """Providers this user can use right now (platform-paid with credits, or their own keys), with live model lists."""
+    user_id, _, _ = _identity(request)
+    keys = (await _keys(user_id)) or {}
+    default_model = os.getenv("DEFAULT_MODEL", "gpt-5.4-mini")
+    out = []
+    for pid, (name, _, _) in _PROVIDERS.items():
+        user_key = keys.get(pid) or (keys.get("gemini") if pid == "google" else None)
+        platform_key = os.getenv(f"{pid.upper()}_API_KEY") if pid != "google" else (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"))
+        key = user_key or platform_key
+        if not key:
+            continue
+        models = await _live_models(pid, key)
+        if not models:
+            continue
+        model = default_model if default_model in models else models[0]
+        out.append({"id": pid, "name": name, "model": model, "models": models, "available": True,
+                    "has_user_key": bool(user_key), "uses_credits": not user_key, "status": "online"})
+    return {"providers": out, "default": out[0]["id"] if out else None}
 
 
 # ── live voice ───────────────────────────────────────────────────────────────────────────────────
