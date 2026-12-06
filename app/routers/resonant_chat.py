@@ -215,11 +215,10 @@ async def _run_architect_background(
                     # Store all events for the frontend to replay
                     session_data.setdefault("events", []).append({"type": etype, "data": edata, "ts": time.time()})
 
-        session_data["status"] = "completed"
-        session_data["completed_at"] = time.time()
-        print(f"[ARCHITECT-BG] Session {chat_id} completed. text_len={len(session_data.get('accumulated_text', ''))}", flush=True)
+        print(f"[ARCHITECT-BG] Session {chat_id} finished streaming. text_len={len(session_data.get('accumulated_text', ''))}", flush=True)
 
-        # Save the message to DB
+        # Save the message to DB BEFORE marking the session completed: the SSE stream treats
+        # "completed" + message_id as "already saved". Marking first let it save a duplicate.
         try:
             from ..db import async_session_factory
             async with async_session_factory() as db_session:
@@ -249,6 +248,8 @@ async def _run_architect_background(
                 print(f"[ARCHITECT-BG] Saved message {assistant_msg.id} for chat {chat_id}", flush=True)
         except Exception as db_err:
             print(f"[ARCHITECT-BG] DB save failed: {db_err}", flush=True)
+        session_data["status"] = "completed"  # no message_id → the SSE stream saves the reply itself
+        session_data["completed_at"] = time.time()
 
     except asyncio.CancelledError:
         session_data["status"] = "cancelled"
@@ -410,6 +411,11 @@ def _mem_cache_key(user_id: str, session_id: Optional[str], message: str) -> str
     import hashlib
     h = hashlib.sha256(message.strip().lower().encode("utf-8")).hexdigest()[:16]
     return f"{user_id}|{session_id or '-'}|{h}"
+
+
+# Short confirmations of an architect proposal ("yes", "do it", "go ahead, build it").
+_AFFIRMATIVE = re.compile(r"^(y|ya|yes|yeah|yep|yup|sure|ok|okay|k|please|pls|do it|go|go ahead|build it|create it|"
+                          r"make it|let'?s do it|sounds good|perfect|great|confirm(ed)?)\b[\s,.!]*(\w+[\s,.!]*){0,4}$", re.I)
 
 
 async def _extract_memories(
@@ -967,7 +973,9 @@ async def stream_message(
     recent_messages_summary = list(reversed(result_msgs_summary.scalars().all()))
 
     # Combine: 5 full messages + summarized older messages
-    recent_messages = recent_messages_full + [
+    # Oldest → newest: summaries of OLDER messages first, then the 5 newest in full (the code
+    # below treats the list's end as the latest turn and [-1] as the current user message).
+    recent_messages = [
         ResonantChatMessage(
             id=m.id, role=m.role, content=f"[SUMMARY] {m.content[:200]}...", 
             hash=m.hash, resonance_score=m.resonance_score,
@@ -975,7 +983,7 @@ async def stream_message(
             created_at=m.created_at, meta_data=m.meta_data
         )
         for m in recent_messages_summary
-    ]
+    ] + recent_messages_full
 
     # Check architect pipeline continuity — route follow-ups to architect
     # Triggers if ANY recent assistant message was from the architect
@@ -1071,7 +1079,7 @@ async def stream_message(
         )
         if _clf_picked_other:
             print(f"[STREAM-DETECT] continuity BROKEN — classifier confidently picked '{_clf_prediction.tool_id}' ({_clf_prediction.confidence:.2f})", flush=True)
-        elif _clf_said_none:
+        elif _clf_said_none and not _AFFIRMATIVE.match(safe_message.strip()):
             print(f"[STREAM-DETECT] continuity BROKEN — classifier says NO TOOL needed (conf={_clf_prediction.confidence:.2f}), general chat", flush=True)
         else:
             # Only keep continuity if this looks like an architect follow-up
@@ -2101,7 +2109,9 @@ async def send_message(
     recent_messages_summary = list(reversed(result_summary.scalars().all()))
 
     # Combine: 5 full messages + summarized older messages
-    recent_messages = recent_messages_full + [
+    # Oldest → newest: summaries of OLDER messages first, then the 5 newest in full (the code
+    # below treats the list's end as the latest turn and [-1] as the current user message).
+    recent_messages = [
         ResonantChatMessage(
             id=m.id, role=m.role, content=f"[SUMMARY] {m.content[:200]}...", 
             hash=m.hash, resonance_score=m.resonance_score,
@@ -2109,7 +2119,7 @@ async def send_message(
             created_at=m.created_at, meta_data=m.meta_data
         )
         for m in recent_messages_summary
-    ]
+    ] + recent_messages_full
     
     # Get previous message ID for lineage
     prev_message_id = None
@@ -2345,7 +2355,7 @@ async def send_message(
         )
         if _clf_picked_other:
             print(f"[TOOL-7.9] continuity BROKEN — classifier confidently picked '{_clf_prediction.tool_id}' ({_clf_prediction.confidence:.2f})", flush=True)
-        elif _clf_said_none:
+        elif _clf_said_none and not _AFFIRMATIVE.match(safe_user_message.strip()):
             print(f"[TOOL-7.9] continuity BROKEN — classifier says NO TOOL needed (conf={_clf_prediction.confidence:.2f}), general chat", flush=True)
         else:
             _is_short_followup = len(safe_user_message.split()) <= 6
