@@ -245,3 +245,13 @@ class ChatMedia(Base):
     mime = Column(String(100), nullable=False)
     data = Column(LargeBinary, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+
+class AssistantSettings(Base):
+    """Per-user assistant permissions: which kinds of changes it may make without asking (autonomy)."""
+    __tablename__ = "assistant_settings"
+
+    user_id = Column(UUID(as_uuid=True), primary_key=True)
+    autonomy = Column(JSON, nullable=False, default=dict)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)

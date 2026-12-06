@@ -102,7 +102,8 @@ async def _prepare(body: SendMessageRequest, request: Request, session: AsyncSes
                                     agent_hash=body.agent_hash))
     await session.commit()
     keys = await _keys(user_id)
-    ctx = tools.ToolContext(user_id=user_id, org_id=org_id, chat_id=chat_id, role=role,
+    autonomy = await tools.load_autonomy(user_id)
+    ctx = tools.ToolContext(autonomy=autonomy, user_id=user_id, org_id=org_id, chat_id=chat_id, role=role,
                             last_user_text="" if from_claude else message, source="claude-code" if from_claude else "user",
                             tavily_key=(keys or {}).get("tavily"))
     return ctx, chat_id, message, history, keys
@@ -308,6 +309,33 @@ async def media(media_id: str, request: Request, session: AsyncSession = Depends
     return Response(content=row.data, media_type=row.mime, headers={"Cache-Control": "private, max-age=86400"})
 
 
+class Autonomy(BaseModel):
+    autonomy: Dict[str, bool]
+
+
+@router.get("/settings/autonomy")
+async def get_autonomy(request: Request):
+    user_id, _, _ = _identity(request)
+    return {"autonomy": await tools.load_autonomy(user_id), "keys": tools.AUTONOMY_KEYS, "always_asks": ["deleting"]}
+
+
+@router.put("/settings/autonomy")
+async def put_autonomy(body: Autonomy, request: Request, session: AsyncSession = Depends(get_session)):
+    """What the assistant may do without asking. Deleting always asks; payments aren't available to it at all."""
+    from ..models import AssistantSettings
+    user_id, _, role = _identity(request)
+    if request.headers.get("x-rg-source") == "claude-code":
+        raise HTTPException(status_code=403, detail="Only you can change the assistant's permissions")
+    clean = {k: bool(v) for k, v in body.autonomy.items() if k in tools.AUTONOMY_KEYS}
+    row = await session.get(AssistantSettings, uuid.UUID(user_id))
+    if row:
+        row.autonomy = clean
+    else:
+        session.add(AssistantSettings(user_id=uuid.UUID(user_id), autonomy=clean))
+    await session.commit()
+    return {"autonomy": clean}
+
+
 # ── live voice ───────────────────────────────────────────────────────────────────────────────────
 
 class VoiceConnect(BaseModel):
@@ -325,7 +353,8 @@ async def voice_connect(body: VoiceConnect, request: Request, session: AsyncSess
     chat = await _chat_for(session, user_id, org_id, body.chat_id, "Voice conversation")
     history = await _history(session, str(chat.id))
     headers = {k.lower(): v for k, v in request.headers.items()}
-    ctx = tools.ToolContext(user_id=user_id, org_id=org_id, chat_id=str(chat.id), role=role)
+    ctx = tools.ToolContext(user_id=user_id, org_id=org_id, chat_id=str(chat.id), role=role,
+                            autonomy=await tools.load_autonomy(user_id))
     try:
         out = await voice.connect(sdp=body.sdp, ctx=ctx, privileged=chat_billing._privileged(headers), history=history,
                                   memory_scope=body.memory_scope or "all", tz=body.client_timezone)

@@ -44,7 +44,7 @@ async def run(
     """Yields {"type": "chunk", "content"} | {"type": "tool", "name", "status"} | {"type": "done", "content", "provider", "model"}
     | {"type": "error", "error"}."""
     memories = await tools.recall(ctx, message, scope=memory_scope)
-    system = prompt.build_instructions(memories, tz=tz)
+    system = prompt.build_instructions(memories, tz=tz, autonomy=ctx.autonomy)
     user_content: Any = message
     if images:
         user_content = [{"type": "text", "text": message}] + [

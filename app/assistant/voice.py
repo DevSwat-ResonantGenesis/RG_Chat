@@ -102,7 +102,7 @@ async def connect(*, sdp: str, ctx: tools.ToolContext, privileged: bool, history
 
     memories = await tools.recall(ctx, "who the user is, their name, work, preferences, plans and recent topics",
                                   limit=10, scope=memory_scope)
-    instructions = prompt.build_instructions(memories, tz=tz, voice=True)
+    instructions = prompt.build_instructions(memories, tz=tz, voice=True, autonomy=ctx.autonomy)
     if history:
         convo = "\n".join(f"{'You' if m['role'] == 'assistant' else 'User'}: {m['content'][:400]}" for m in history[-12:])
         instructions += f"\n\nTHIS CONVERSATION SO FAR (continue it, don't restart):\n{convo}"

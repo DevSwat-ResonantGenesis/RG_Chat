@@ -77,11 +77,51 @@ class ToolContext:
     actions: List[Dict[str, Any]] = field(default_factory=list)  # what changed, for the UI / audit
     ui_actions: List[Dict[str, Any]] = field(default_factory=list)  # screen actions for the browser (open_ui)
     media: List[Dict[str, Any]] = field(default_factory=list)       # what media tools made (for the regenerate card)
-    source: str = "user"   # "claude-code" when relayed by a Claude Code session (rg_ask): it can never confirm
+    source: str = "user"   # "claude-code" when relayed by a Claude Code session (rg_ask)
+    autonomy: Dict[str, bool] = field(default_factory=dict)  # the user's "do this without asking" permissions
 
     def headers(self) -> Dict[str, str]:
         return {"x-user-id": self.user_id, "x-org-id": self.org_id, "x-user-role": self.role,
                 "Content-Type": "application/json"}
+
+
+# Autonomy: what the user lets the assistant do without asking. Deleting always asks.
+AUTONOMY_KEYS = ["agents", "computer", "browser", "platform", "claude_code_requests"]
+ALWAYS_ASK = {"delete_agent"}
+
+
+def _autonomy_category(name: str, args: Dict[str, Any]) -> Optional[str]:
+    if name in ("create_agent", "update_agent", "run_agent", "stop_agent_run", "schedule_agent"):
+        return "agents"
+    if name in ("computer_run", "computer_claude_code", "computer_terminal"):
+        return "computer"
+    if name == "computer_browser":
+        return "browser"
+    if name == "call_platform":
+        return None if str(args.get("method", "")).upper() == "DELETE" else "platform"
+    return None
+
+
+def allowed_without_asking(name: str, args: Dict[str, Any], ctx: "ToolContext") -> bool:
+    if name in ALWAYS_ASK:
+        return False
+    cat = _autonomy_category(name, args)
+    if not cat or not ctx.autonomy.get(cat):
+        return False
+    if ctx.source == "claude-code" and not ctx.autonomy.get("claude_code_requests"):
+        return False
+    return True
+
+
+async def load_autonomy(user_id: str) -> Dict[str, bool]:
+    try:
+        from ..db import async_session_factory
+        from ..models import AssistantSettings
+        async with async_session_factory() as s:
+            row = await s.get(AssistantSettings, uuid.UUID(user_id))
+            return {k: bool(v) for k, v in (row.autonomy or {}).items() if k in AUTONOMY_KEYS} if row else {}
+    except Exception:
+        return {}
 
 
 def is_confirmation(text: str) -> bool:
@@ -387,7 +427,9 @@ async def execute(name: str, args: Dict[str, Any], ctx: ToolContext) -> str:
                     or (name == "computer_terminal" and args.get("action") == "type"))
         if name == "computer_run" and is_read_only_command(str(args.get("command") or "")):
             mutating = False  # reading (ps, ls, df, git status...) doesn't need a yes
-        if mutating and not (args.get("confirmed") is True and is_confirmation(ctx.last_user_text)):
+        if mutating and allowed_without_asking(name, args, ctx):
+            pass  # the user allowed this kind of change without asking (Settings > autonomy)
+        elif mutating and not (args.get("confirmed") is True and is_confirmation(ctx.last_user_text)):
             if ctx.source == "claude-code":
                 return ("NOT DONE: this request came from a Claude Code session, which can't approve actions. Say that the "
                         "user must approve it themselves in their Resonant Genesis chat.")

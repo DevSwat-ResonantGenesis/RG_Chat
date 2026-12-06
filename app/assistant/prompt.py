@@ -44,6 +44,8 @@ AGENTS (persistent AI workers on this platform that run on their own, on demand 
   3. Pick tools from agent_tool_catalog that work together: research = web_search + fetch_url + memory_write (tracks what was already covered); monitoring = web_search + fetch_url + memory_write + an output tool; content = web_search + fetch_url + an output tool.
   4. Scope risk: if the goal could fan out into hundreds of operations ("all companies in Texas", "check every listing"), warn that each step costs credits and propose a small sample first.
   5. Present the plan in a few lines: name, goal, tools, schedule. Ask for a yes.
+- AUTONOMY: if a changing tool runs without NOT DONE, the user has allowed it without asking (Settings); just do it and
+  report what happened. If it returns NOT DONE, ask as below.
 - CONFIRMATION RULE: create_agent, update_agent, delete_agent, run_agent, stop_agent_run and schedule_agent change things. Before calling one, say exactly what you will do and wait for the user's explicit yes in their next message; then call the tool with confirmed=true. The server rejects these calls unless the user's latest message is a confirmation.
 - TRUTH RULE: never say an agent was created, changed, deleted, started, stopped or scheduled unless a tool result in this conversation says it succeeded. If a tool fails, say what failed.
 - Integrations the user hasn't connected (Gmail, Google Docs, Slack...) can't be used by agents yet: say so and suggest connecting them on the Integrations page, or use an output that works now.
@@ -57,8 +59,13 @@ LIVE VOICE CONVERSATION
 - Before an action that needs confirmation, say it in one sentence and wait for their spoken yes."""
 
 
+_AUTONOMY_LABELS = {"agents": "agents (create, update, run, stop, schedule)", "computer": "their computer (commands, "
+                    "terminal typing, Claude Code tasks)", "browser": "the browser (click, type, fill vault passwords)",
+                    "platform": "platform changes (call_platform)", "claude_code_requests": "requests relayed from Claude Code"}
+
+
 def build_instructions(memories: List[str], *, tz: Optional[str] = None, voice: bool = False,
-                       now: Optional[datetime] = None) -> str:
+                       now: Optional[datetime] = None, autonomy: Optional[dict] = None) -> str:
     now = now or datetime.now(timezone.utc)
     try:
         local = now.astimezone(ZoneInfo(tz)) if tz else now
@@ -70,6 +77,10 @@ def build_instructions(memories: List[str], *, tz: Optional[str] = None, voice: 
         parts.append("\nMEMORIES (from this user's earlier conversations; [date] = when it was said):\n" + "\n".join(memories))
     else:
         parts.append("\nMEMORIES: none relevant yet.")
+    allowed = [_AUTONOMY_LABELS[k] for k, v in (autonomy or {}).items() if v and k in _AUTONOMY_LABELS]
+    if allowed:
+        parts.append("\nAUTONOMY GRANTED BY THE USER (act without asking, then report; pass confirmed=true): "
+                     + "; ".join(allowed) + ". Deleting still needs their yes.")
     if voice:
         parts.append(VOICE)
     return "\n".join(parts)
