@@ -89,7 +89,10 @@ async def run(
             except json.JSONDecodeError:
                 args = {}
             yield {"type": "tool", "name": c.name, "status": "running"}
+            n_ui = len(ctx.ui_actions)
             result = await tools.execute(c.name, args, ctx)
+            for action in ctx.ui_actions[n_ui:]:
+                yield {"type": "ui", "action": action}
             yield {"type": "tool", "name": c.name, "status": "failed" if result.startswith(("FAILED", "NOT DONE")) else "done"}
             messages.append({"role": "tool", "tool_call_id": c.id, "content": result})
         if round_text:

@@ -125,6 +125,8 @@ async def message_stream(body: SendMessageRequest, request: Request, background:
             elif ev["type"] == "tool":
                 yield _sse({"event": "step", "step": ev["name"], "status": ev["status"],
                             "message": f"{ev['name'].replace('_', ' ')}…" if ev["status"] == "running" else ""})
+            elif ev["type"] == "ui":
+                yield _sse({"event": "ui_action", "action": ev["action"]})
             elif ev["type"] == "error":
                 yield _sse({"event": "error", "error": ev["error"]})
                 return

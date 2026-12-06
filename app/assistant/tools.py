@@ -39,6 +39,7 @@ class ToolContext:
     last_user_text: str = ""            # the user's latest message (text) or utterance (voice)
     tavily_key: Optional[str] = None    # BYOK search key, if the user has one
     actions: List[Dict[str, Any]] = field(default_factory=list)  # what changed, for the UI / audit
+    ui_actions: List[Dict[str, Any]] = field(default_factory=list)  # screen actions for the browser (open_ui)
 
     def headers(self) -> Dict[str, str]:
         return {"x-user-id": self.user_id, "x-org-id": self.org_id, "x-user-role": self.role,
@@ -96,6 +97,31 @@ SPECS: List[Dict[str, Any]] = [
                          "confirmed": _CONFIRMED}, ["agent_id", "schedule", "confirmed"])},
     {"name": "agent_runs", "description": "Recent runs of an agent with status and result summary.",
      "parameters": _obj({"agent_id": {"type": "string"}}, ["agent_id"])},
+]
+UI_PANELS = ["agents", "agent", "memory", "terminal", "code", "preview", "visualizer", "state_physics"]
+UI_PAGES = {
+    "agents": "/agents", "agent_templates": "/agent-templates", "run_history": "/execution-history",
+    "integrations": "/integrations", "billing": "/billing", "usage": "/usage", "settings": "/settings",
+    "api_keys": "/settings/api-keys", "profile": "/profile", "teams": "/teams", "marketplace": "/marketplace",
+    "workflow_designer": "/workflow-designer", "ide": "/ide", "code_visualizer": "/code-visualizer",
+    "memory": "/resonant-memory", "dashboard": "/dashboard", "help": "/help", "chat_settings": "/settings/resonant-chat",
+}
+SPECS += [
+    {"name": "open_ui", "description": "Open something on the user's screen. Prefer a split-view panel (opens next to the chat and "
+     "keeps a voice call going): panel=agents|agent|memory|terminal|code|preview|visualizer|state_physics (agent needs agent_id). "
+     "Use page=<name> only when they ask to go to a page: " + ", ".join(UI_PAGES) + ".",
+     "parameters": _obj({"panel": {"type": "string", "enum": UI_PANELS}, "page": {"type": "string", "enum": list(UI_PAGES)},
+                         "agent_id": {"type": "string"}, "close": {"type": "boolean", "description": "close the split view"}})},
+    {"name": "platform_api", "description": "Find platform API endpoints you can call for the user with call_platform (agents, runs, "
+     "schedules, teams, webhooks, memory, notifications, profile, settings, credits/usage). Search by keywords.",
+     "parameters": _obj({"search": {"type": "string"}, "service": {"type": "string", "description": "optional: agents|memory|"
+                         "notifications|user|chat|billing|auth"}}, ["search"])},
+    {"name": "call_platform", "description": "Call a platform endpoint found with platform_api, as the user (their permissions). "
+     "GET runs immediately; POST/PUT/PATCH/DELETE change things and need the user's explicit yes first (confirmed=true).",
+     "parameters": _obj({"service": {"type": "string"}, "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
+                         "path": {"type": "string", "description": "the path with parameters filled in, e.g. /agents/123/sessions"},
+                         "query": {"type": "object"}, "body": {"type": "object"}, "confirmed": _CONFIRMED},
+                        ["service", "method", "path"])},
 ]
 NEEDS_CONFIRMATION = {"create_agent", "update_agent", "delete_agent", "run_agent", "stop_agent_run", "schedule_agent"}
 
@@ -201,11 +227,12 @@ async def _schedule(ctx: ToolContext, agent_id: str, schedule: Dict[str, Any], g
 async def execute(name: str, args: Dict[str, Any], ctx: ToolContext) -> str:
     """Run one tool; always returns text for the model (errors included), never raises."""
     try:
-        if name in NEEDS_CONFIRMATION and not (args.get("confirmed") is True and is_confirmation(ctx.last_user_text)):
+        mutating = name in NEEDS_CONFIRMATION or (name == "call_platform" and str(args.get("method", "GET")).upper() != "GET")
+        if mutating and not (args.get("confirmed") is True and is_confirmation(ctx.last_user_text)):
             return ("NOT DONE: this action needs the user's explicit confirmation. Tell them exactly what you will do "
                     "and ask them to confirm; call again with confirmed=true only after their next message says yes.")
         result = await _run(name, args, ctx)
-        if name in NEEDS_CONFIRMATION:
+        if mutating and not str(result).startswith(("FAILED", "NOT DONE")):
             ctx.actions.append({"tool": name, "args": {k: v for k, v in args.items() if k != "confirmed"}, "ok": True})
         return _clip(result)
     except ToolError as e:
@@ -294,4 +321,26 @@ async def _run(name: str, a: Dict[str, Any], ctx: ToolContext) -> Any:
         runs = await _agents(ctx, "GET", f"/{a['agent_id']}/sessions")
         return [{k: r.get(k) for k in ("id", "status", "current_goal", "created_at", "completed_at", "error_message") if r.get(k)}
                 for r in (runs or [])[:10]] or "no runs yet"
+    if name == "open_ui":
+        if a.get("close"):
+            action: Dict[str, Any] = {"type": "close_split"}
+        elif a.get("panel"):
+            if a["panel"] not in UI_PANELS:
+                raise ToolError(f"unknown panel; use one of {UI_PANELS}")
+            if a["panel"] == "agent" and not a.get("agent_id"):
+                raise ToolError("panel=agent needs agent_id")
+            action = {"type": "panel", "panel": a["panel"], **({"agent_id": a["agent_id"]} if a.get("agent_id") else {})}
+        elif a.get("page") in UI_PAGES:
+            action = {"type": "page", "path": UI_PAGES[a["page"]]}
+        else:
+            raise ToolError("give panel or page")
+        ctx.ui_actions.append(action)
+        return {"opened_on_screen": action}
+    if name == "platform_api":
+        from . import platform
+        return await platform.search(a.get("search", ""), a.get("service"))
+    if name == "call_platform":
+        from . import platform
+        return await platform.call(ctx, a.get("service", ""), a.get("method", "GET"), a.get("path", ""),
+                                   a.get("query") or {}, a.get("body"))
     raise ToolError(f"unknown tool {name}")
