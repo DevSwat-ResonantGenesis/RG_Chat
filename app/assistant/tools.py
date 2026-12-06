@@ -144,13 +144,28 @@ SPECS += [
      "parameters": _obj({"command": {"type": "string"}, "cwd": {"type": "string"}, "confirmed": _CONFIRMED}, ["command", "confirmed"])},
     {"name": "computer_claude_code", "description": "Give a coding task to Claude Code on the user's computer (runs `claude -p` in a folder "
      "and returns its answer). Confirm the task and folder first (confirmed=true).",
-     "parameters": _obj({"prompt": {"type": "string"}, "cwd": {"type": "string"}, "confirmed": _CONFIRMED}, ["prompt", "confirmed"])},
+     "parameters": _obj({"prompt": {"type": "string"}, "cwd": {"type": "string"},
+                         "session_id": {"type": "string", "description": "resume this Claude Code session (from computer_claude_sessions)"},
+                         "continue_latest": {"type": "boolean", "description": "continue the most recent session in cwd"},
+                         "confirmed": _CONFIRMED}, ["prompt", "confirmed"])},
+    {"name": "computer_claude_sessions", "description": "List recent Claude Code sessions on the user's computer (id, folder, "
+     "last used, first message) so one can be resumed with computer_claude_code(session_id=...).",
+     "parameters": _obj({"limit": {"type": "integer"}})},
+    {"name": "computer_browser", "description": "Drive the browser on the user's computer: open a page, read it, screenshot it, "
+     "click (selector/text/label), type a value, or fill a password from the computer's local vault by its name (the value "
+     "never reaches you). click / type / fill_secret need the user's yes first (confirmed=true).",
+     "parameters": _obj({"action": {"type": "string", "enum": ["open", "read", "screenshot", "click", "type", "fill_secret"]},
+                         "url": {"type": "string"}, "selector": {"type": "string"}, "text": {"type": "string"},
+                         "label": {"type": "string"}, "value": {"type": "string"}, "secret": {"type": "string"},
+                         "submit": {"type": "boolean"}, "confirmed": _CONFIRMED}, ["action"])},
+    {"name": "computer_vault_names", "description": "Names of the secrets stored in the user's local vault (values are never shown).",
+     "parameters": _obj({})},
     {"name": "computer_screenshot", "description": "Take a screenshot of the user's computer screen when they ask to see it.",
      "parameters": _obj({})},
     {"name": "computer_local_models", "description": "List the local AI models (Ollama / LM Studio) on the user's computer.",
      "parameters": _obj({})},
 ]
-COMPUTER_ACTIONS = {"computer_status": "system.info", "computer_run": "shell.run", "computer_claude_code": "claude.run",
+COMPUTER_ACTIONS = {"computer_vault_names": "vault.names", "computer_claude_sessions": "claude.sessions", "computer_status": "system.info", "computer_run": "shell.run", "computer_claude_code": "claude.run",
                     "computer_screenshot": "screen.capture", "computer_local_models": "llm.models"}
 
 UI_PANELS = ["agents", "agent", "memory", "terminal", "code", "preview", "visualizer", "state_physics"]
@@ -315,7 +330,8 @@ async def _schedule(ctx: ToolContext, agent_id: str, schedule: Dict[str, Any], g
 async def execute(name: str, args: Dict[str, Any], ctx: ToolContext) -> str:
     """Run one tool; always returns text for the model (errors included), never raises."""
     try:
-        mutating = name in NEEDS_CONFIRMATION or (name == "call_platform" and str(args.get("method", "GET")).upper() != "GET")
+        mutating = (name in NEEDS_CONFIRMATION or (name == "call_platform" and str(args.get("method", "GET")).upper() != "GET")
+                    or (name == "computer_browser" and args.get("action") in ("click", "type", "fill_secret")))
         if mutating and not (args.get("confirmed") is True and is_confirmation(ctx.last_user_text)):
             return ("NOT DONE: this action needs the user's explicit confirmation. Tell them exactly what you will do "
                     "and ask them to confirm; call again with confirmed=true only after their next message says yes.")
@@ -419,22 +435,28 @@ async def _run(name: str, a: Dict[str, Any], ctx: ToolContext) -> Any:
         data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"error": r.text[:300]}
         if r.status_code >= 400 or not data.get("success", True):
             raise ToolError(str(data.get("error") or data.get("detail") or data)[:400])
-        hosted = await _host_media(ctx, data.get("result", data))
+        raw = data.get("result", data)
+        if isinstance(raw, dict) and raw.get("audio_base64") and not raw.get("audio_url"):  # TTS returns raw base64 mp3
+            raw = {**{k: v for k, v in raw.items() if k != "audio_base64"},
+                   "audio_url": f"data:audio/mpeg;base64,{raw['audio_base64']}"}
+        hosted = await _host_media(ctx, raw)
         url = _media_url(hosted)
         if url:
             ctx.media.append({"kind": MEDIA_KIND[name], "prompt": a.get("prompt") or a.get("text") or "",
                               "model": a.get("model") or MEDIA_MODELS[MEDIA_KIND[name]][0]["id"], "url": url})
         return hosted
-    if name in COMPUTER_ACTIONS:
-        params = {k: v for k, v in a.items() if k in ("command", "cwd", "prompt") and v}
+    if name in COMPUTER_ACTIONS or name == "computer_browser":
+        device_action = f"browser.{a.get('action')}" if name == "computer_browser" else COMPUTER_ACTIONS[name]
+        params = {k: v for k, v in a.items() if k in ("command", "cwd", "prompt", "session_id", "continue_latest", "limit",
+                                                     "url", "selector", "text", "label", "value", "secret", "submit") and v}
         async with httpx.AsyncClient(timeout=1900) as c:
             r = await c.post(f"{GATEWAY_URL}/api/v1/devices/call",
                              headers={"x-internal-service-key": os.getenv("AUTH_INTERNAL_SERVICE_KEY") or os.getenv("INTERNAL_SERVICE_KEY", "")},
-                             json={"user_id": ctx.user_id, "action": COMPUTER_ACTIONS[name], "params": params})
+                             json={"user_id": ctx.user_id, "action": device_action, "params": params})
         data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"ok": False, "error": r.text[:200]}
         if not data.get("ok"):
             raise ToolError(data.get("error") or "the computer did not complete the request")
-        if name == "computer_screenshot":
+        if name in ("computer_screenshot", "computer_browser") and data.get("image_url"):
             data = await _host_media(ctx, data)
             if data.get("image_url"):
                 ctx.media.append({"kind": "image", "prompt": "screenshot", "model": "screen", "url": data["image_url"]})
