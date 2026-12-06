@@ -98,6 +98,22 @@ SPECS: List[Dict[str, Any]] = [
     {"name": "agent_runs", "description": "Recent runs of an agent with status and result summary.",
      "parameters": _obj({"agent_id": {"type": "string"}}, ["agent_id"])},
 ]
+SPECS += [
+    {"name": "create_image", "description": "Generate an image from a description (uses credits).",
+     "parameters": _obj({"prompt": {"type": "string"}}, ["prompt"])},
+    {"name": "create_video", "description": "Generate a short video from a description (uses credits; takes a minute or two). "
+     "If it returns a video_id that is still processing, call again with video_id to check.",
+     "parameters": _obj({"prompt": {"type": "string"}, "aspect_ratio": {"type": "string", "enum": ["landscape", "portrait", "square"]},
+                         "video_id": {"type": "string"}}, ["prompt"])},
+    {"name": "create_music", "description": "Generate a short music track from a description (uses credits).",
+     "parameters": _obj({"prompt": {"type": "string"}}, ["prompt"])},
+    {"name": "create_speech", "description": "Turn text into spoken audio (uses credits).",
+     "parameters": _obj({"text": {"type": "string"}, "voice": {"type": "string", "enum": ["alloy", "echo", "fable", "onyx", "nova", "shimmer"]}},
+                        ["text"])},
+]
+MEDIA_TOOLS = {"create_image": "generate_image", "create_video": "generate_video", "create_music": "generate_music",
+               "create_speech": "generate_audio"}
+
 UI_PANELS = ["agents", "agent", "memory", "terminal", "code", "preview", "visualizer", "state_physics"]
 UI_PAGES = {
     "agents": "/agents", "agent_templates": "/agent-templates", "run_history": "/execution-history",
@@ -321,6 +337,17 @@ async def _run(name: str, a: Dict[str, Any], ctx: ToolContext) -> Any:
         runs = await _agents(ctx, "GET", f"/{a['agent_id']}/sessions")
         return [{k: r.get(k) for k in ("id", "status", "current_goal", "created_at", "completed_at", "error_message") if r.get(k)}
                 for r in (runs or [])[:10]] or "no runs yet"
+    if name in MEDIA_TOOLS:
+        tool_input = {k: v for k, v in a.items() if v not in (None, "")}
+        if name == "create_speech":
+            tool_input.setdefault("model", "tts-1")
+        async with httpx.AsyncClient(timeout=300) as c:
+            r = await c.post(f"{AGENTS_URL}/agents/tools/execute", headers=ctx.headers(),
+                             json={"tool_name": MEDIA_TOOLS[name], "tool_input": tool_input})
+        data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"error": r.text[:300]}
+        if r.status_code >= 400 or not data.get("success", True):
+            raise ToolError(str(data.get("error") or data.get("detail") or data)[:400])
+        return data.get("result", data)
     if name == "open_ui":
         if a.get("close"):
             action: Dict[str, Any] = {"type": "close_split"}
