@@ -218,8 +218,10 @@ async def _stream_local(messages: list, model: str, user_id: str):
     async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.post(
             f"{gateway_url}/api/v1/local-llm/tunnel/completions",
-            headers={"Content-Type": "application/json", "x-user-id": user_id},
-            json={"messages": messages, "model": model, "temperature": 0.7, "max_tokens": 16384},
+            headers={"Content-Type": "application/json",
+                     "x-internal-service-key": os.getenv("AUTH_INTERNAL_SERVICE_KEY") or os.getenv("INTERNAL_SERVICE_KEY", "")},
+            json={"messages": messages, "model": model or "llama3.1:8b", "temperature": 0.7, "max_tokens": 4096,
+                  "user_id": user_id},
         )
         if resp.status_code == 503:
             raise Exception("No local LLM tunnel active — open DevSwat in your browser and connect your local LLM on the Integrations page.")
